@@ -78,7 +78,7 @@ export async function setCostAction(itemId: string, code: string, amount: string
   return res;
 }
 
-export type NewProductDraft = { name: string; brand?: string; category?: string; photoTemplate?: string; upc?: string };
+export type NewProductDraft = { name: string; brand?: string; category?: string; photoTemplate?: string; upc?: string; model?: string; description?: string; retailCents?: number | null };
 
 export async function linkProductAction(itemId: string, code: string, a: { productId?: string | null; newProduct?: NewProductDraft | null; variantId?: string | null; size?: string; color?: string }) {
   const ctx = await requireUser();

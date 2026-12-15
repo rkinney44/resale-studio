@@ -6,11 +6,13 @@ import Link from "next/link";
 import { Camera, Check, ImagePlus, MapPin, Search, X } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { classifyScan } from "@/lib/codes";
-import { Button, Field, Input } from "@/components/ui";
+import { Button, Input, Textarea } from "@/components/ui";
+import { fmtCents, parseCents } from "@/lib/money";
 import { Scanner } from "@/components/scanner";
 import type { ProductPick } from "@/server/inventory";
 import { checkBinAction, productPickAction, searchProductsAction, type NewProductDraft } from "./actions";
 import { PHOTO_TEMPLATES } from "./shared";
+import { LabeledOnline, OnlineNote, type OnlineState } from "./online";
 
 export type Variant = { id: string; size: string; color: string };
 export type PickedProduct = ProductPick & { variants: Variant[] };
@@ -152,12 +154,15 @@ const blankDraft = (upc?: string): NewProductDraft => ({ name: "", brand: "", ca
  * Pick the product once: search what's already here, or describe a new one with just a name, brand, category and photo style.
  * A new product is only created when the item is saved.
  */
-export function ProductChooser({ value, onChange, recent, brands, categories, initialUpc, startNew }: {
+export function ProductChooser({ value, onChange, recent, brands, categories, initialUpc, startNew, online }: {
   value: ProductChoice | null; onChange: (v: ProductChoice | null) => void; recent: ProductPick[]; brands: string[]; categories: string[]; initialUpc?: string; startNew?: boolean;
+  /** what an online barcode lookup found, for the "Found online, please check" marks */
+  online?: OnlineState | null;
 }) {
   const [q, setQ] = useState("");
   const [results, setResults] = useState<ProductPick[] | null>(null);
   const [creating, setCreating] = useState(!!startNew);
+  const [retailEdit, setRetailEdit] = useState<string | null>(null); // what she typed in the retail price, once she types
   const [err, setErr] = useState<string | null>(null);
   const [busy, start] = useTransition();
   const seq = useRef(0);
@@ -197,17 +202,34 @@ export function ProductChooser({ value, onChange, recent, brands, categories, in
   if (creating || value?.draft) {
     const d = value?.draft ?? blankDraft(initialUpc);
     const set = (patch: Partial<NewProductDraft>) => onChange({ draft: { ...d, ...patch } });
+    const onlineHere = !!online && !!d.upc && online.upc === d.upc;
+    const found = onlineHere && online.state === "found" ? online.prefill : null;
+    // the mark stays while the value is still exactly what was found; once she changes it, it's hers
+    const is = (k: "name" | "brand" | "category" | "model" | "description", v: string | undefined | null) => !!found?.[k] && (v ?? "") === found[k];
     return (
       <div className="space-y-3 rounded-2xl border border-taupe-soft bg-paper p-4">
         <div className="flex items-center justify-between">
           <span className="font-medium">New product</span>
           <button type="button" className="min-h-11 px-2 text-sm text-charcoal-soft underline" onClick={() => { setCreating(false); onChange(null); }}>Pick an existing one instead</button>
         </div>
-        <Field label="Name"><Input value={d.name} onChange={(e) => set({ name: e.target.value })} placeholder="Floral wrap dress" autoComplete="off" /></Field>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Brand"><Input value={d.brand ?? ""} onChange={(e) => set({ brand: e.target.value })} list="rs-brands" autoComplete="off" /></Field>
-          <Field label="Category"><Input value={d.category ?? ""} onChange={(e) => set({ category: e.target.value })} list="rs-categories" autoComplete="off" /></Field>
+        {onlineHere && <OnlineNote online={online} />}
+        <LabeledOnline label="Name" found={is("name", d.name)}><Input value={d.name} onChange={(e) => set({ name: e.target.value })} placeholder="Floral wrap dress" autoComplete="off" /></LabeledOnline>
+        <div className={cn("grid gap-3", found ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-2")}>
+          <LabeledOnline label="Brand" found={is("brand", d.brand)}><Input value={d.brand ?? ""} onChange={(e) => set({ brand: e.target.value })} list="rs-brands" autoComplete="off" /></LabeledOnline>
+          <LabeledOnline label="Category" found={is("category", d.category)}><Input value={d.category ?? ""} onChange={(e) => set({ category: e.target.value })} list="rs-categories" autoComplete="off" /></LabeledOnline>
         </div>
+        {(found?.model || d.model) && (
+          <LabeledOnline label="Model or style number" found={is("model", d.model)}><Input value={d.model ?? ""} onChange={(e) => set({ model: e.target.value })} autoComplete="off" /></LabeledOnline>
+        )}
+        {(found?.description || d.description) && (
+          <LabeledOnline label="Description" found={is("description", d.description)}><Textarea value={d.description ?? ""} onChange={(e) => set({ description: e.target.value })} rows={3} /></LabeledOnline>
+        )}
+        {(found?.retailCents != null || d.retailCents != null) && (
+          <LabeledOnline label="Original retail price" found={found?.retailCents != null && d.retailCents === found.retailCents}>
+            <Input value={retailEdit ?? (d.retailCents != null ? fmtCents(d.retailCents) : "")} inputMode="decimal" autoComplete="off" className="w-40"
+              onChange={(e) => { setRetailEdit(e.target.value); const c = parseCents(e.target.value); set({ retailCents: c !== null && c >= 0 ? c : null }); }} />
+          </LabeledOnline>
+        )}
         <datalist id="rs-brands">{brands.map((b) => <option key={b} value={b} />)}</datalist>
         <datalist id="rs-categories">{categories.map((c) => <option key={c} value={c} />)}</datalist>
         <div>
@@ -249,8 +271,10 @@ export function ProductChooser({ value, onChange, recent, brands, categories, in
 }
 
 /** Size and color for one item: tap one the product already has, or type a new one. */
-export function VariantPicker({ variants, value, onChange, sizes }: {
+export function VariantPicker({ variants, value, onChange, sizes, found }: {
   variants: Variant[]; value: { variantId: string | null; size: string; color: string }; onChange: (v: { variantId: string | null; size: string; color: string }) => void; sizes: readonly string[];
+  /** size and color an online barcode lookup found, marked "Found online, please check" while unchanged */
+  found?: { size: string | null; color: string | null } | null;
 }) {
   const label = (v: Variant) => [v.size, v.color].filter(Boolean).join(" · ") || "No size or color";
   return (
@@ -259,13 +283,13 @@ export function VariantPicker({ variants, value, onChange, sizes }: {
         <Chips label={variants.length > 40 ? `Sizes and colors this product already has (first 40 of ${variants.length}; type below for the others)` : "Sizes and colors this product already has"} options={variants.slice(0, 40).map((v) => ({ value: v.id, label: label(v) }))} value={value.variantId}
           onChange={(id) => { const v = variants.find((x) => x.id === id); onChange(v ? { variantId: v.id, size: v.size, color: v.color } : { variantId: null, size: "", color: "" }); }} />
       )}
-      <div className="grid grid-cols-2 gap-3">
-        <Field label={variants.length ? "Or a new size" : "Size"}>
+      <div className={cn("grid gap-3", found?.size || found?.color ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-2")}>
+        <LabeledOnline label={variants.length ? "Or a new size" : "Size"} found={!value.variantId && !!found?.size && value.size === found.size}>
           <Input value={value.variantId ? "" : value.size} onChange={(e) => onChange({ variantId: null, size: e.target.value, color: value.variantId ? "" : value.color })} list="rs-sizes" autoComplete="off" autoCapitalize="characters" placeholder="M" />
-        </Field>
-        <Field label={variants.length ? "and color" : "Color"}>
+        </LabeledOnline>
+        <LabeledOnline label={variants.length ? "and color" : "Color"} found={!value.variantId && !!found?.color && value.color === found.color}>
           <Input value={value.variantId ? "" : value.color} onChange={(e) => onChange({ variantId: null, size: value.variantId ? "" : value.size, color: e.target.value })} autoComplete="off" placeholder="Sage" />
-        </Field>
+        </LabeledOnline>
       </div>
       <datalist id="rs-sizes">{sizes.map((s) => <option key={s} value={s} />)}</datalist>
     </div>

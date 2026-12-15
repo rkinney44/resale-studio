@@ -108,6 +108,21 @@ Good to know:
 - You can create up to 5,000 items in one batch and print up to 1,000 labels in one PDF.
 - If a save fails because of the connection, check Inventory before trying again so nothing is added twice. The screen tells you this too.
 
+### When a store barcode is new to you
+
+The first time you scan a store barcode, the app checks a product database on the web for it. If it finds it, the new product form is already filled in: name, brand, description, and sometimes the kind of thing, a model number, the original retail price, a size and a color. Each of those has a yellow mark that says **Found online, please check**. Look each one over and change anything that's off. The mark goes away on anything you change. Nothing is saved until you tap **Save** or **Create items**.
+
+A few things to know:
+
+- **Your own products always come first.** Once you've saved a barcode, every later scan uses your details, not the web's.
+- **Kind of thing** is only filled in when the web's wording matches one of your own categories. Otherwise you'll see what the web calls it, as a hint, and you pick.
+- **Prices.** Only a price clearly marked as the list price goes in as the original retail price. The "sold online for" range is what marketplaces charged, so it's shown as a hint and never filled in.
+- **Picture from the web.** A small picture may show next to the details. It's there to help you tell if it's the right thing. It's not your photo and it's never saved with the item. Take your own photo as usual.
+- **Size and color** are filled in only if the web lists them. Clothing barcodes often stand for one size and color, so check the tag on the one in your hand.
+- **Not found online.** Clothing, handmade, vintage and resale pieces are often missing from these databases. You'll see "Not found online. Fill it in once and the next scan of this barcode fills itself."
+- **Used up for today.** The free lookup allows 100 checks a day. When they're gone you'll see "Online lookup is used up for today." Everything still works by hand, and the barcode will be checked again on a later scan.
+- The check never holds you up. If it's slow or the web doesn't answer, just keep typing.
+
 ## Taking photos
 
 Open **More, Photos**.

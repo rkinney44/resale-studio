@@ -8,6 +8,7 @@ import { UserError } from "@/server/core";
 import * as inv from "@/server/inventory";
 import * as intake from "@/server/intake";
 import { aiCopyPath, displayCopyPath } from "@/server/photos";
+import { lookupOnline, toPrefill, type OnlinePrefill } from "@/server/barcode-lookup";
 import type { NewProductDraft } from "../inventory/actions";
 
 type Picked = NonNullable<Awaited<ReturnType<typeof inv.getProductPick>>>;
@@ -51,6 +52,30 @@ export async function floorScanAction(raw: string) {
     if (hit.state === "not_item" || !hit.code) return { kind: "other", message: "That isn't an item label, a tag barcode or a bin label." };
     return { kind: "label", state: hit.state, code: hit.code, label: hit.label };
   }));
+}
+
+export type OnlineView =
+  | { state: "found"; prefill: OnlinePrefill }
+  | { state: "own"; product: Picked }
+  | { state: "not_found" | "failed" | "used_up" | "off" };
+
+/**
+ * A new store barcode: ask the outside product database (server side, at most about 5 seconds) and hand back a
+ * prefill for the new product form. Her own catalog always wins. Nothing is saved as a product here.
+ */
+export async function lookupBarcodeAction(upc: string) {
+  const ctx = await requireUser();
+  return run<OnlineView>(async () => {
+    if (!can(ctx, "inventory")) throw new UserError("Your account can look at inventory but can't add it.");
+    const r = await lookupOnline((fn) => ctx.db(fn), String(upc ?? "").slice(0, 20));
+    if (r.state === "own") {
+      const product = await ctx.db((tx) => inv.getProductPick(tx, r.productId));
+      return product ? { state: "own", product } : { state: "not_found" };
+    }
+    if (r.state !== "found") return { state: r.state };
+    const { categories } = await ctx.db((tx) => inv.intakeSuggestions(tx));
+    return { state: "found", prefill: toPrefill(r.product, categories) };
+  });
 }
 
 export type FloorPayload = {

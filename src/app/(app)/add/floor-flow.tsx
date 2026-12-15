@@ -13,6 +13,7 @@ import type { ProductPick } from "@/server/inventory";
 import { moveItemsAction } from "../inventory/actions";
 import { COMMON_SIZES, CONDITIONS } from "../inventory/shared";
 import { Chips, ErrorNote, PhotoInput, ProductChooser, VariantPicker, uploadPhotosFor, type PickedProduct, type ProductChoice } from "../inventory/ui";
+import { applyPrefill, useOnlineLookup } from "../inventory/online";
 import { floorSaveAction, floorScanAction, undoLastAction } from "./actions";
 
 type Step = "scan" | "photo" | "details" | "label" | "bin" | "done";
@@ -88,6 +89,15 @@ export function FloorFlow({ mode, initialLabel, initialProduct, newUpc, recent, 
   const stepRef = useRef(step), labelRef = useRef(label), savedRef = useRef(saved);
   useEffect(() => { stepRef.current = step; labelRef.current = label; savedRef.current = saved; });
   const top = useRef<HTMLDivElement>(null);
+
+  // a new store barcode: look it up online once and fill what is still empty (she checks it before saving)
+  const online = useOnlineLookup(choice?.draft?.upc || null, (v, upc) => {
+    if (v.state === "own") { setChoice((c) => (c?.draft?.upc === upc ? { existing: v.product } : c)); return; }
+    if (v.state !== "found") return;
+    setChoice((c) => (c?.draft && c.draft.upc === upc ? { draft: applyPrefill(c.draft, v.prefill) } : c));
+    setVariant((x) => (x.variantId || x.size || x.color ? x : { variantId: null, size: v.prefill.size ?? "", color: v.prefill.color ?? "" }));
+  });
+  const onlineFound = online?.state === "found" ? online.prefill : null;
 
   const go = useCallback((s: Step) => { setStep(s); setErr(null); top.current?.scrollIntoView({ block: "start", behavior: "smooth" }); }, []);
   const skipped: Step[] = [...(canPhoto ? [] : ["photo" as Step]), ...(label && label !== "new" ? ["label" as Step] : []), ...(bin && step !== "bin" ? ["bin" as Step] : [])];
@@ -304,11 +314,11 @@ export function FloorFlow({ mode, initialLabel, initialProduct, newUpc, recent, 
                   <button type="button" className="mt-1 min-h-11 text-sm font-medium underline" onClick={() => setChoice(null)}>Not this product</button>
                 </div>
               ) : (
-                <ProductChooser value={choice} onChange={setChoice} recent={recent} brands={brands} categories={categories} initialUpc={newUpc} />
+                <ProductChooser value={choice} onChange={setChoice} recent={recent} brands={brands} categories={categories} initialUpc={newUpc} online={online} />
               )}
               {choice && (
                 <div><span className="mb-1.5 block text-sm font-medium text-charcoal-soft">Size and color of this one</span>
-                  <VariantPicker variants={choice.existing?.variants ?? []} value={variant} onChange={setVariant} sizes={COMMON_SIZES} /></div>
+                  <VariantPicker variants={choice.existing?.variants ?? []} value={variant} onChange={setVariant} sizes={COMMON_SIZES} found={choice.draft ? onlineFound : null} /></div>
               )}
               {mode === "recovery" && <button type="button" className="min-h-11 text-sm font-medium text-charcoal-soft underline" onClick={() => { setUseProduct(false); setChoice(null); }}>Just a few words instead</button>}
             </>

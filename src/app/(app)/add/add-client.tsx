@@ -9,6 +9,7 @@ import type { ProductPick } from "@/server/inventory";
 import { moveItemsAction } from "../inventory/actions";
 import { COMMON_SIZES, CONDITIONS } from "../inventory/shared";
 import { BinPicker, Chips, ErrorNote, ProductChooser, type PickedProduct, type ProductChoice } from "../inventory/ui";
+import { applyPrefill, useOnlineLookup, type OnlineState } from "../inventory/online";
 import { addBatchAction, floorScanAction } from "./actions";
 import { FloorFlow } from "./floor-flow";
 
@@ -67,10 +68,10 @@ export function AddFlow({ initialMode, initialProduct, newUpc, labelsWaiting, ca
   );
 }
 
-type FlowProps = Shared & { choice: ProductChoice | null; setChoice: (c: ProductChoice | null) => void; newUpc: string };
+type FlowProps = Shared & { choice: ProductChoice | null; setChoice: React.Dispatch<React.SetStateAction<ProductChoice | null>>; newUpc: string };
 
 /** "What is it" for a batch: scan the tag, search, or describe a new product. Also understands a purchase label scanned here. */
-function ProductStep({ choice, setChoice, newUpc, recent, brands, categories, onPurchase }: FlowProps & { onPurchase?: (id: string) => void }) {
+function ProductStep({ choice, setChoice, newUpc, recent, brands, categories, onPurchase, online }: FlowProps & { onPurchase?: (id: string) => void; online?: OnlineState | null }) {
   const [msg, setMsg] = useState<{ tone: "rose" | "sage" | "amber"; text: string; href?: string; link?: string } | null>(null);
   const [upc, setUpc] = useState(newUpc);
   const [busy, start] = useTransition();
@@ -99,7 +100,7 @@ function ProductStep({ choice, setChoice, newUpc, recent, brands, categories, on
           {msg.text} {msg.href && <Link href={msg.href} className="font-semibold underline">{msg.link}</Link>}
         </div>
       )}
-      <ProductChooser value={choice} onChange={(c) => { setChoice(c); if (!c) setMsg(null); }} recent={recent} brands={brands} categories={categories} initialUpc={upc} />
+      <ProductChooser value={choice} onChange={(c) => { setChoice(c); if (!c) setMsg(null); }} recent={recent} brands={brands} categories={categories} initialUpc={upc} online={online} />
     </div>
   );
 }
@@ -138,6 +139,14 @@ function BatchFlow(props: FlowProps) {
   const [err, setErr] = useState<string | null>(null);
   const [busy, start] = useTransition();
   const [done, setDone] = useState<BatchDone | null>(null);
+  // a new store barcode: look it up online once and fill what is still empty (she checks it before creating)
+  const online = useOnlineLookup(choice?.draft?.upc || null, (v, upc) => {
+    if (v.state === "own") { setChoice((c) => (c?.draft?.upc === upc ? { existing: v.product } : c)); return; }
+    if (v.state !== "found") return;
+    setChoice((c) => (c?.draft && c.draft.upc === upc ? { draft: applyPrefill(c.draft, v.prefill) } : c));
+    if (v.prefill.size) setSizes((l) => (l.length ? l : [v.prefill.size!]));
+    if (v.prefill.color) setColors((l) => (l.length ? l : [v.prefill.color!]));
+  });
 
   const rows = sizes.length ? sizes : [""];
   const cols = colors.length ? colors : [""];
@@ -172,7 +181,7 @@ function BatchFlow(props: FlowProps) {
   return (
     <div className="space-y-6">
       <Step n={1} title="What is it?" hint="entered once for the whole batch">
-        <ProductStep {...props} onPurchase={setLotId} />
+        <ProductStep {...props} onPurchase={setLotId} online={online} />
       </Step>
 
       <Step n={2} title="Sizes and colors">
