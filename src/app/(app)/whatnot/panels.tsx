@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Badge, Button, Field, Input, Money, Notice, Select, Thumb } from "@/components/ui";
 import { cn } from "@/lib/cn";
@@ -278,8 +278,12 @@ const STATE_LABEL: Record<SalesRowState, { label: string; tone: "sage" | "blush"
 };
 const signed = (c: number) => `${c < 0 ? "−" : c > 0 ? "+" : ""}${fmtCents(Math.abs(c))}`;
 
-export function SalesImport({ fields, shows, fixedShowId }: {
+export function SalesImport({ fields, shows, fixedShowId, preload, onImported }: {
   fields: { key: SalesField; label: string; required: boolean }[]; shows: { id: string; title: string }[]; fixedShowId?: string | null;
+  /** a file that is already stored (from "Add from a file"): read it from this address instead of asking her to choose it */
+  preload?: { url: string; name: string } | null;
+  /** called once the import is saved, with its record id */
+  onImported?: (batchId: string) => void;
 }) {
   const router = useRouter();
   const fileRef = useRef<File | null>(null);
@@ -311,8 +315,21 @@ export function SalesImport({ fields, shows, fixedShowId }: {
     if (!fileRef.current) return;
     setError(null);
     const r = await commitSalesAction(body(mapping, manual, showId, true));
-    if (r.ok) { setDone(r.data); setPreview(null); router.refresh(); } else setError(r.error);
+    if (r.ok) { setDone(r.data); setPreview(null); onImported?.(r.data.batchId); router.refresh(); } else setError(r.error);
   });
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (!preload || loaded.current) return;
+    loaded.current = true;
+    (async () => {
+      try {
+        const res = await fetch(preload.url, { credentials: "same-origin" });
+        if (!res.ok) throw new Error(String(res.status));
+        const f = new File([await res.blob()], preload.name, { type: "text/csv" });
+        fileRef.current = f; setFileName(f.name); check(null, {}, showId);
+      } catch { setError("The file couldn't be loaded. Go back and try again."); }
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const acting = preview ? preview.counts.new_sale + preview.counts.update_sale + preview.counts.refund + preview.counts.adjustment : 0;
   const toReview = preview ? preview.counts.unmatched + preview.counts.review + preview.counts.problem : 0;
   const diffs = preview ? preview.rows.filter((r) => r.priceDiffersCents !== null) : [];
@@ -328,11 +345,11 @@ export function SalesImport({ fields, shows, fixedShowId }: {
           </Select>
         </Field>
       )}
-      <label className="block">
+      {preload ? <p className="rounded-2xl border border-taupe-soft bg-paper p-3 text-sm">File: <span className="font-medium">{preload.name}</span></p> : <label className="block">
         <span className="mb-1.5 block text-sm font-medium text-charcoal-soft">Report from Whatnot (.csv)</span>
         <input type="file" accept=".csv,text/csv" className="block w-full rounded-2xl border border-taupe-soft bg-paper p-3 text-base file:mr-3 file:rounded-full file:border-0 file:bg-charcoal file:px-4 file:py-2 file:text-ivory"
           onChange={(e) => { const f = e.target.files?.[0] ?? null; fileRef.current = f; setFileName(f?.name ?? null); setPreview(null); setDone(null); setMapping(null); setManual({}); setShowAll(false); setUsePrice(new Set()); if (f) check(null, {}, showId); }} />
-      </label>
+      </label>}
       {pending && <p className="text-sm text-charcoal-soft" role="status">Working on {fileName}…</p>}
       {error && <Notice tone="rose">{error}</Notice>}
 

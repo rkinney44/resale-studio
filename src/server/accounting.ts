@@ -967,7 +967,7 @@ export async function listAdjustmentsPage(tx: Tx, o: PageOpts & { kind?: string 
 
 // ---------- the review list (anything the app could not classify) ----------
 
-export const EXCEPTION_SOURCES: Record<string, string> = { whatnot_report: "Whatnot report", bank_import: "Bank or card file", sales_import: "Sales file", manual: "Added by hand", sale: "A sale", bank_match: "Bank matching" };
+export const EXCEPTION_SOURCES: Record<string, string> = { whatnot_report: "Whatnot report", bank_import: "Bank or card file", sales_import: "Sales file", manual: "Added by hand", sale: "A sale", bank_match: "Bank matching", inbox: "Add from a file" };
 /** Say in plain words what a review item is and what she can do about it. Unknown kinds get an honest generic line. */
 export function explainException(e: { source: string; kind: string }): string {
   const k = e.kind;
@@ -975,6 +975,7 @@ export function explainException(e: { source: string; kind: string }): string {
   if (k === "oversold") return "A sale was recorded for something the count says you don't have. Find the unit and match it to the order, correct the count, or cancel or refund the sale.";
   if (k === "unit_mismatch") return "A different item than the one ordered was matched to this sale. If that was on purpose, note why and close this. If not, unmatch it from the order and scan the right one.";
   if (k === "matched_more_than_once") return "One record was matched to more than one bank line before the app started checking for that. Open bank matching and make sure the lines really add up to it.";
+  if (k === "sale_needs_item") return "A file showed a sale, but no item in stock matched it, so the sale wasn't recorded. Find the item (scan it or search for it), record the sale on it, then close this with a note.";
   if (/refund/.test(k)) return "The file shows a refund the app couldn't tie to a sale by itself. Link it to the sale and record the refund there, or dismiss it with a note.";
   if (/tip/.test(k)) return "The file shows a tip. Record it as a tip so it counts as revenue.";
   if (/carrier|shipping/.test(k)) return "The file shows a shipping or carrier charge or credit that isn't part of a sale. Record it as a shipping adjustment so shipping costs are right.";

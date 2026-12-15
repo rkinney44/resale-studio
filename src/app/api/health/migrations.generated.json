@@ -83,6 +83,10 @@
     {
       "filename": "0920_integration2.sql",
       "checksum": "b358bc12e0f5da9ad820a0455d4edaeaf5d15ab0bf997853f1b791bc70ebded3"
+    },
+    {
+      "filename": "0930_inbox.sql",
+      "checksum": "d9ed8646907be5248bc39fab1df87fd7b51b5b5f9a9c0c42fb056c02e9822b3e"
     }
   ]
 }

@@ -5,8 +5,8 @@
 import type { Tx } from "@/lib/db";
 import { UserError } from "@/server/core";
 
-export type AiKind = "identify" | "listing" | "receipt" | "test";
-export const AI_KIND_NAMES: Record<AiKind, string> = { identify: "Reading item photos", listing: "Writing listings", receipt: "Reading receipts", test: "Connection tests" };
+export type AiKind = "identify" | "listing" | "receipt" | "document" | "test";
+export const AI_KIND_NAMES: Record<AiKind, string> = { identify: "Reading item photos", listing: "Writing listings", receipt: "Reading receipts", document: "Reading files", test: "Connection tests" };
 
 /** Used until the owner chooses her own numbers, so a mistake can never run up a large bill unnoticed. */
 export const DEFAULT_LIMITS = { daily_requests: 200, monthly_requests: 3000 } as const;

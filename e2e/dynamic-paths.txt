@@ -35,3 +35,9 @@
 /whatnot?tab=files
 /whatnot?tab=connection
 /orders/pick
+/inbox/{inboxReceipt}
+/inbox/{inboxManual}
+/inbox/{inboxBank}
+/inbox/{inboxSaved}
+/inbox/{inboxFailed}
+/inbox/{inboxBank}/import?entry={inboxBankEntry}

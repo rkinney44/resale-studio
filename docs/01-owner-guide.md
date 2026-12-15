@@ -23,7 +23,7 @@ Everything else is under **More** (the menu button at the top right on a phone):
 | Get organized | Get Organized, Labels, Shelves & Bins, Photos, Products |
 | Sell | Listings, Live Shows, Where I Sell, Move It Along |
 | Buy | Purchases, Before I Buy |
-| Money | Money, Sales |
+| Money | Money, Add from a file, Sales, Needs Review |
 | Studio | Work Session, Heads Up, Import & Export, Team, Settings |
 
 Three rules the app follows everywhere:
@@ -225,6 +225,40 @@ If the connection drops, the screen keeps your taps and retries while the page s
 
 Status: the show screens load in a browser test and the logic is Tested. Running a real show on an iPad, and importing a real Whatnot report, are Built, not yet run.
 
+## Add from a file
+
+One place for any paper or file about money: a receipt photo, a PDF invoice, a Whatnot report, a bank or card statement, or a spreadsheet. Open it from the **Add from a file** button on Home, or **More, Add from a file**.
+
+1. Tap **Add files**. Take a photo, or pick one or several files at once (photos, PDF, CSV, Excel or text).
+2. Each file uploads and the app works out what it is. On a bad connection the file is kept on your phone and finishes by itself later.
+3. Tap **Check it now** (or open the file from the **Needs a look** tab). The file is shown at the top, and what the app found is underneath.
+4. For each entry, check the boxes against the file and fix anything that is off. Change **What is this?** if the app picked the wrong kind.
+5. Tap **Looks right, save**. Only then does anything go into your books. Tap **Not this** to skip an entry, or **Set aside the whole file** to keep the file without recording anything.
+
+What each kind becomes:
+
+| What is this? | What happens when you save |
+|---|---|
+| A purchase of stock | A new purchase, with the file attached as its receipt. "I don't know what I paid" keeps the cost Unknown, never $0. |
+| A business expense | An expense in the category you pick, with the file attached. |
+| A sale | The app looks for the item by its number or exact title. One item matches: it is marked sold. Several identical ones: you scan the one you send when packing. Nothing matches: it goes to **Needs Review** as "This sale needs its item". Nothing is made up. |
+| A refund to a buyer | The app finds the sale by order number, then by amount and date. Found: the refund is recorded on it (the item goes back on the shelf only if you tick that box). Not found: it goes to **Needs Review**. |
+| A payout, my own money, a sales tax payment | Recorded on the Money screens, the same as typing them in. |
+| A bank statement, a Whatnot report, or a spreadsheet | Tap **Open the import preview**. You see the same preview as on the Bank, Whatnot or Import page, and confirm there. The file is then marked as saved. |
+
+Good to know:
+
+- **Already added.** If you add the exact same file again, nothing new is made. The app tells you where the first one went.
+- **Looks like something you already have.** If your books already have a record with the same store, date and amount, the app asks first. Tap **It's the same one** to attach the file to that record, or **Save anyway** if it really is a second one.
+- **Tapping save twice** saves once.
+- **AI help.** When AI help is set up, the app reads photos and PDFs and fills in the boxes. Every box it filled shows a label like "AI: fairly sure" or "AI: guessing, check", and the entry says "AI suggestion, please check". Anything it could not read stays empty. Without AI help, you pick what the file is and type the details yourself. Everything else works the same.
+- **Long PDFs.** Only the first 100 pages are read. The app says which pages were skipped.
+- **Old Excel files (.xls)** can't be read. Save them as .xlsx or CSV and add that instead. A workbook with several sheets: only the first sheet is read, and the app says so.
+- **Sharing from another app.** On iPhone you can't send a file to Resale Studio from the Share button in Mail or Files (Safari doesn't allow that for home screen apps). Open Resale Studio and tap **Add files** instead.
+- The four tabs: **Needs a look**, **Saved** (with links to what each file became), **Set aside**, and **Couldn't read**.
+
+Status: Tested on a computer, including a pretend iPhone screen (adding two files at once, saving an expense, bringing in a bank file, adding the same file again). Reading real receipts with AI is Built, not yet run.
+
 ## Purchases and receipts
 
 Open **More, Purchases**.
@@ -237,6 +271,8 @@ Open **More, Purchases**.
 4. Tap **Save purchase**. Then add its items (scan them, or type item numbers or a range).
 
 ### Add a receipt
+
+You can also add receipts (and any other file) through **Add from a file**, above. The steps below still work.
 
 1. Go to **Receipts** and upload a photo or PDF.
 2. Check the details against the receipt. Tick that you have checked them.

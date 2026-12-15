@@ -185,7 +185,8 @@ export async function cleanupOrphanUploads(
 
   const known = await service(async (tx) => {
     const photos = await tx<{ storage_path: string; display_path: string | null }[]>`select storage_path, display_path from photos`;
-    const docs = await tx<{ storage_path: string }[]>`select storage_path from documents`;
+    const docs = await tx<{ storage_path: string }[]>`select storage_path from documents
+      union select p from inbox_files, unnest(array[storage_path, view_path, csv_path]) as p where p is not null`; // "Add from a file" keeps its files under documents/ too
     return { photos: new Set(photos.flatMap((r) => [stem(r.storage_path), ...(r.display_path ? [stem(r.display_path)] : [])])), docs: new Set(docs.map((r) => r.storage_path)) };
   });
   for (const [prefix, isKnown] of [["photos", (p: string) => known.photos.has(stem(p))], ["documents", (p: string) => known.docs.has(p)]] as const) {

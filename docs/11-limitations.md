@@ -69,6 +69,20 @@ Labels: **Tested**, **Built, not yet run**, **Not built**, as defined in the [RE
 | 39 | **No error-reporting service and no migration tracking table.** | Problems are found by her noticing them. | Add an error tracker. Keep a written log of applied migrations. |
 | 40 | **Preview deployment protection was not checked.** Previews require sign-in and use the development database. | None if development holds no real data. | Check current Vercel terms. Never put real data in development. |
 
+### Add from a file (`/inbox`, migration `0930_inbox.sql`)
+
+| # | Limitation | What it means for Kaitlyn | What would fix it |
+|---|---|---|---|
+| 67 | **Reading photos and PDFs with a real AI key: Built, not yet run.** The request shape, the "document" usage kind, the 100 page PDF cut and the handling of null fields, a multi-transaction answer, a failed answer and the spreadsheet guess are Tested against a stand-in server only (`tests/inbox.test.ts`). How well the real model reads her receipts, statements and reports is unknown. | Suggestions may be poor or missing at first. Every file still works by hand. | Set `ANTHROPIC_API_KEY` and `AI_MODEL` on development and add ten real files of each kind. |
+| 68 | **iPhone share sheet: Not built, and not possible today.** Safari does not support the web share target for home screen apps, so files can't be sent to the app from Mail or Files. Not built for Android either. | She opens the app and taps Add files. | Nothing on the app side for iPhone. |
+| 69 | **Old Excel (.xls) is not read.** Only the first sheet of an .xlsx is read (the screen says so). Excel dates are converted only when the cell is formatted as a date. | Save as .xlsx or CSV. | A spreadsheet library. |
+| 70 | **Spreadsheets handed to the bank and Whatnot importers still travel through the server** (item 24): the inbox stores the file directly, but those two importers send the file in their own request, so files over about 4 MB are refused there. The inventory, purchases and sales importer uses the direct upload path. | Split very large bank or Whatnot files. | Move those two importers to the direct upload path. |
+| 71 | **Photos larger than about 4.5 MB (or HEIC) are read through a smaller JPEG copy** made on the phone, or on the server for HEIC. PNG or WebP over 4.5 MB with no copy are not sent to the AI (the screen says to fill it in by hand). PDFs over 22 MB are not sent. | Very large files are typed in by hand. | Server-side resizing for PNG and WebP. |
+| 72 | **A sale is matched to an item only by item number or exact title.** Order numbers are used to spot a sale already recorded, not to find the item. | Many sales from a report go to Needs Review. Use the Whatnot report import for Whatnot sales instead. | Fuzzy matching with a review step. |
+| 73 | **The accountant role can look at files here but can't add or save them**, the same as every other money screen (only owner or partner with money access can change money records). | | |
+| 74 | **No Heads Up or work session to-do for files waiting in Needs a look.** The count shows on the tab only. | She checks the screen herself. | Add a to-do kind. |
+| 75 | **Real use on an iPhone, and through Supabase storage, is Built, not yet run.** The browser flow (`e2e/inbox-flow.mjs`) ran on a simulated iPhone screen against local storage. Loading a stored spreadsheet into an import preview fetches its signed storage link from the browser, which has not been tried against Supabase. | | First-run checklist on development. |
+
 ## P3: minor
 
 | # | Limitation | What it means for Kaitlyn | What would fix it |

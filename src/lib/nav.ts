@@ -19,6 +19,7 @@ export const MORE: NavItem[] = [
   { group: "Buy", href: "/purchases", label: "Purchases", icon: "ShoppingBag", fin: true, blurb: "Hauls, receipts and costs" },
   { group: "Buy", href: "/planning", label: "Before I Buy", icon: "Scale", fin: true, blurb: "Check a purchase first" },
   { group: "Money", href: "/money", label: "Money", icon: "PiggyBank", fin: true, blurb: "Am I making money?" },
+  { group: "Money", href: "/inbox", label: "Add from a file", icon: "FileUp", fin: true, blurb: "Receipts, reports, statements: drop in any file" },
   { group: "Money", href: "/sales", label: "Sales", icon: "Receipt", fin: true, blurb: "Everything sold" },
   { group: "Money", href: "/money/exceptions", label: "Needs Review", icon: "ClipboardCheck", fin: true, blurb: "Money records the app couldn't sort on its own" },
   { group: "Studio", href: "/work", label: "Work Session", icon: "Timer", blurb: "A focused to-do run" },

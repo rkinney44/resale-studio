@@ -9,6 +9,7 @@ npm run -s db:local >/dev/null
 ./scripts/dev-user.sh inv@example.test devpass resale_dev inventory_assistant >/dev/null
 rm -rf "${LOCAL_STORAGE_DIR:-/tmp/resale-storage}"/photos
 npx tsx e2e/seed.ts >/dev/null
+npx tsx --conditions=react-server e2e/inbox-seed.ts >/dev/null
 scripts/localdb.sh resale_empty >/dev/null
 ./scripts/dev-user.sh owner@example.test devpass resale_empty >/dev/null
 rm -rf /tmp/resale-storage-empty

@@ -1,5 +1,5 @@
 "use client";
-import { useRef, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { Badge, Button, Card, CardTitle, Field, LinkButton, Notice, Select } from "@/components/ui";
 import type { CommitResult, FieldDef, ImportKind, ImportOptions, Mapping, ValidateResult } from "@/server/imports";
@@ -35,9 +35,13 @@ function Check({ checked, onChange, label, hint }: { checked: boolean; onChange:
   );
 }
 
-export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
+export function ImportWizard({ kind, title, noun, fields, canCost, channels, preload, onImported }: {
   kind: ImportKind; title: string; noun: string; fields: FieldDef[]; canCost: boolean;
   channels: { id: string; name: string; historical: boolean }[];
+  /** a file that is already stored (from "Add from a file"): read it from this address instead of asking her to choose it */
+  preload?: { url: string; name: string } | null;
+  /** called once every row is in, with the import's record id */
+  onImported?: (batchId: string) => void;
 }) {
   const [step, setStep] = useState<"upload" | "map" | "check" | "done">("upload");
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
@@ -108,10 +112,23 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
         }
         tries = 0;
         setProgress({ done: res.data.next, total: res.data.total });
-        if (res.data.done) { setDone(res.data); setStep("done"); setProgress(null); return; }
+        if (res.data.done) { setDone(res.data); setStep("done"); setProgress(null); onImported?.(begun.data.batchId); return; }
       }
     });
   }
+
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (!preload || loaded.current) return;
+    loaded.current = true;
+    (async () => {
+      try {
+        const res = await fetch(preload.url, { credentials: "same-origin" });
+        if (!res.ok) throw new Error(String(res.status));
+        onFile(new File([await res.blob()], preload.name, { type: "text/csv" }));
+      } catch { setError("The file couldn't be loaded. Go back and try again."); }
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const steps = ["Choose file", "Match columns", "Check", "Done"];
   const at = { upload: 0, map: 1, check: 2, done: 3 }[step];

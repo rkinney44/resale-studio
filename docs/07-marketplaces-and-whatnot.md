@@ -64,6 +64,8 @@ On the Whatnot page, **Files and imports**. Columns and allowed values are Whatn
 
 Upload the Financial report (developers.whatnot.com/reports) or the Weekly Orders report (help article 36772664621837). Any other layout works after matching columns by hand.
 
+The same report can also be dropped into **Add from a file** (`/inbox`). It is recognized from its columns (`whatnot.detectSalesMapping`, the same check the Whatnot page uses) and opened in this same preview with the file already loaded; nothing below changes. When the import is saved, the file is marked done in the inbox with a link to the import. Status: Tested with built files (tests/inbox.test.ts and the browser flow in e2e/inbox-flow.mjs use a bank file; the Whatnot hand-off shares the same code path). A real Whatnot report through the inbox is Built, not yet run (see limitation 15).
+
 1. **Preview (changes nothing):** every row is listed by type with its count and file amount, the net effect on revenue, fees and shipping you paid, and per row what it will do.
 2. **Every row type is handled:**
    - `ORDER_EARNINGS`: a new sale, or the real fees and order number for a sale already recorded (live show, by hand, or an earlier API read). One physical item named by item number is tied to that item. "One of these" (several identical units available) is recorded with no unit: **you'll scan the one you actually pick.** Exactly one available unit is tied directly.

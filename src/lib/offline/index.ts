@@ -97,6 +97,12 @@ export function enqueueReceipt(a: { file: File; lotId?: string | null; kind?: st
   return getQueue().add({ kind: "receipt", blob: a.file, blobName: a.file.name || "receipt", payload: { lotId: a.lotId ?? "", kind: a.kind ?? "receipt" }, label: `Receipt ${a.file.name || ""}`.trim() });
 }
 
+/** "Add from a file": keep any file on this device and upload it as soon as possible. Resolves when it is safely stored (not when it is uploaded). */
+export function enqueueInbox(file: File, idempotencyKey: string = newKey()): Promise<JobView> {
+  keepStorage();
+  return getQueue().add({ kind: "inbox", blob: file, blobName: file.name || "file", payload: {}, label: file.name || "A file", idempotencyKey });
+}
+
 /** A scan step to finish later. kind: "assign_bin" {itemCode, binCode} | "scan_pick" {code} | "scan_pack" {orderId, code}. */
 export function enqueueAction(kind: "assign_bin" | "scan_pick" | "scan_pack", payload: Record<string, string>, label: string, idempotencyKey: string = newKey()): Promise<JobView> {
   return getQueue().add({ kind, payload, label, idempotencyKey });

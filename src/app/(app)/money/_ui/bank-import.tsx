@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { Card, CardTitle, Field, Input, Notice, Select } from "@/components/ui";
 import { fmtCents } from "@/lib/money";
 import type { BankImportResult, BankMapping } from "@/server/accounting";
@@ -10,7 +10,13 @@ import { importBankAction, previewBankAction, type BankPreview } from "../action
 type Style = "single" | "split";
 
 /** Bank or card CSV: choose the file, check how the columns were read, fix any, then import. Importing the same file twice adds nothing. */
-export function BankImport({ accounts }: { accounts: string[] }) {
+export function BankImport({ accounts, preload, onImported }: {
+  accounts: string[];
+  /** a file that is already stored (from "Add from a file"): read it from this address instead of asking her to choose it */
+  preload?: { url: string; name: string } | null;
+  /** called once the lines are imported, with the import's record id */
+  onImported?: (batchId: string) => void;
+}) {
   const [file, setFile] = useState<{ name: string; text: string } | null>(null);
   const [account, setAccount] = useState(accounts[0] ?? "Business checking");
   const [map, setMap] = useState<Partial<BankMapping>>({});
@@ -35,6 +41,18 @@ export function BankImport({ accounts }: { accounts: string[] }) {
     const text = await f.text();
     setFile({ name: f.name, text }); refresh(text, null, "single", account);
   };
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (!preload || loaded.current) return;
+    loaded.current = true;
+    (async () => {
+      try {
+        const res = await fetch(preload.url, { credentials: "same-origin" });
+        if (!res.ok) throw new Error(String(res.status));
+        await pick(new File([await res.blob()], preload.name, { type: "text/csv" }));
+      } catch { setError("The file couldn't be loaded. Go back and try again."); }
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const change = (k: keyof BankMapping, val: string | boolean) => { const m = { ...map, [k]: val === "" ? null : val }; setMap(m); if (file) refresh(file.text, m, style, account); };
   const changeStyle = (s: Style) => { setStyle(s); if (file) refresh(file.text, map, s, account); };
   const cols = preview?.headers ?? [];
@@ -68,7 +86,7 @@ export function BankImport({ accounts }: { accounts: string[] }) {
         )}
         <div className="mt-4 flex flex-wrap gap-2">
           <Link href="/money/bank/match" className="flex h-12 items-center rounded-full bg-charcoal px-5 font-medium text-ivory">Match these lines</Link>
-          <button type="button" className="h-12 rounded-full border border-taupe-soft px-5 font-medium" onClick={() => { setResult(null); setFile(null); setPreview(null); setMap({}); }}>Import another file</button>
+          {!preload && <button type="button" className="h-12 rounded-full border border-taupe-soft px-5 font-medium" onClick={() => { setResult(null); setFile(null); setPreview(null); setMap({}); }}>Import another file</button>}
         </div>
       </Card>
     );
@@ -77,15 +95,16 @@ export function BankImport({ accounts }: { accounts: string[] }) {
   return (
     <Card>
       <CardTitle>Import a bank or card file</CardTitle>
-      <p className="mb-3 mt-1 text-sm text-charcoal-soft">Download a CSV of transactions from your bank or card website, then choose it here. It&apos;s safe to import overlapping dates: lines you already have are skipped.</p>
-      <ActionForm action={importBankAction} className="space-y-3" onResult={(r) => { if (r.ok) setResult(r.data); }}>
+      <p className="mb-3 mt-1 text-sm text-charcoal-soft">{preload ? "Check how the columns were read, then import." : "Download a CSV of transactions from your bank or card website, then choose it here."} It&apos;s safe to import overlapping dates: lines you already have are skipped.</p>
+      <ActionForm action={importBankAction} className="space-y-3" onResult={(r) => { if (r.ok) { setResult(r.data); onImported?.(r.data.batchId); } }}>
         <Field label="Which account is this?" hint="A name you'll recognize. Use the same name each time for the same account.">
           <Input name="account" list="bank-accounts" value={account} onChange={(e) => setAccount(e.target.value)} onBlur={() => { if (file && preview) refresh(file.text, map, style, account); }} required />
           <datalist id="bank-accounts">{accounts.map((a) => <option key={a} value={a} />)}</datalist>
         </Field>
+        {preload ? <p className="rounded-2xl border border-taupe-soft bg-paper p-3 text-sm">File: <span className="font-medium">{preload.name}</span></p> : (
         <Field label="CSV file">
           <input type="file" accept=".csv,text/csv" onChange={(e) => pick(e.target.files?.[0])} className="block w-full text-sm file:mr-3 file:h-12 file:rounded-full file:border-0 file:bg-taupe-soft file:px-5 file:font-medium" />
-        </Field>
+        </Field>)}
         <input type="hidden" name="text" value={file?.text ?? ""} /><input type="hidden" name="filename" value={file?.name ?? ""} /><input type="hidden" name="amount_style" value={style} />
         {busy && <p className="text-sm text-charcoal-soft" role="status">Reading the file…</p>}
         {error && <div role="alert"><Notice tone="rose">{error}</Notice></div>}

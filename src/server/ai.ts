@@ -231,6 +231,73 @@ export function extractReceipt(file: Img, opts: AiOptions = {}) {
   }, ReceiptSchema, opts);
 }
 
+// ---------- reading any bookkeeping document ("Add from a file") ----------
+
+export const DOC_TYPES = ["purchase_receipt", "expense_receipt", "sales_report", "payout_statement", "refund", "sales_tax_payment", "owner_money", "other"] as const;
+export type DocType = (typeof DOC_TYPES)[number];
+export const TXN_KINDS = ["purchase", "expense", "sale", "refund", "payout", "owner_money", "tax_payment", "other"] as const;
+export type TxnKind = (typeof TXN_KINDS)[number];
+const TxnSchema = z.object({
+  kind: z.preprocess((v) => (typeof v === "string" && (TXN_KINDS as readonly string[]).includes(v) ? v : "other"), z.enum(TXN_KINDS)),
+  date: suggested(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)), counterparty: suggested(text),
+  total_cents: suggested(cents), merchandise_cents: suggested(cents), shipping_cents: suggested(cents), tax_cents: suggested(cents),
+  fees_cents: suggested(cents), discount_cents: suggested(cents),
+  /** true only when the fee amount is printed on the document itself (never worked out) */
+  fees_printed: z.boolean().nullable().default(false).transform((v) => v === true),
+  order_number: suggested(text), item_number: suggested(text), item_title: suggested(text), payment_method: suggested(text),
+  /** owner money only: money she put in, or took out */
+  direction: suggested(z.enum(["in", "out"])),
+  lines: z.array(z.object({ description: z.string().trim().max(400), quantity: z.number().nonnegative().nullable(), unit_price_cents: cents.nullable(), confidence: conf })).max(300).default([]),
+});
+export const DocumentSchema = z.object({
+  doc_type: suggested(z.enum(DOC_TYPES)),
+  transactions: z.array(TxnSchema).max(50).default([]),
+  /** what the AI could not read, in a few words (blurry, cut off, handwriting ...) */
+  unreadable: z.string().trim().max(500).nullable().optional().transform((v) => v || null),
+});
+export type DocumentExtract = z.infer<typeof DocumentSchema>;
+export type DocumentTxn = z.infer<typeof TxnSchema>;
+
+/**
+ * Read a photo, PDF or plain text of any money document: what kind of document it is, and every transaction on it.
+ * Same honesty rules and limits as receipts. Anything not printed comes back null, never worked out or guessed.
+ */
+export function readDocument(file: Img | { text: string }, opts: AiOptions = {}) {
+  const isText = "text" in file;
+  return structured({
+    kind: "document", maxTokens: 6000, images: isText ? [] : [file],
+    system: `You read bookkeeping documents for a one-person clothing resale business. ${HONESTY} Amounts are integer cents, always positive. Dates are YYYY-MM-DD. Never add up, subtract or estimate an amount yourself: copy only amounts that are printed. Reply with JSON only.`,
+    user: `${isText ? `This is the text of a document:\n"""\n${file.text.slice(0, 20000)}\n"""\n` : ""}Say what this document is and list every money transaction on it.
+Return JSON: {"doc_type": {"value": one of ${DOC_TYPES.map((d) => `"${d}"`).join(", ")}, "confidence": "high"|"medium"|"low"},
+ "transactions": [ {"kind": one of ${TXN_KINDS.map((d) => `"${d}"`).join(", ")},
+   "date", "counterparty" (store, supplier, marketplace or bank as printed), "total_cents", "merchandise_cents", "shipping_cents", "tax_cents", "fees_cents", "discount_cents",
+   "order_number", "item_number" (a code like ITM-000123 if printed), "item_title", "payment_method", "direction" ("in" or "out", owner money only)
+   (each of those {"value": ..., "confidence": "high"|"medium"|"low"}),
+   "fees_printed": true only if a fee amount is printed on the document,
+   "lines": [{"description","quantity","unit_price_cents","confidence"}] } ],
+ "unreadable": a few words about anything you could not read, or null}.
+"purchase" is stock bought to resell. "expense" is a business cost that is not stock (packaging, supplies, software, ads). "sale" is something she sold. "payout" is money a marketplace or processor sent to her bank.
+One receipt is usually one transaction. A sales report or statement can have many: list each one. Use null for anything not printed.`,
+  }, DocumentSchema, opts);
+}
+
+/** Map spreadsheet columns to one of the app's importers. Only the header row and a few sample rows are ever sent. */
+export const SHEET_ROUTES = ["whatnot_report", "bank_lines", "inventory", "purchases", "sales", "none"] as const;
+export const SheetGuessSchema = z.object({
+  route: suggested(z.enum(SHEET_ROUTES)),
+  reason: z.string().trim().max(300).nullable().optional().transform((v) => v || null),
+});
+export type SheetGuess = z.infer<typeof SheetGuessSchema>;
+export function guessSpreadsheet(headers: string[], sample: string[][], opts: AiOptions = {}) {
+  const table = [headers, ...sample.slice(0, 5)].map((r) => r.map((c) => String(c ?? "").slice(0, 60)).join(" | ")).join("\n");
+  return structured({
+    kind: "document", maxTokens: 400,
+    system: `You sort spreadsheets for a bookkeeping app. ${HONESTY} Reply with JSON only.`,
+    user: `Here are the column names and first rows of a spreadsheet:\n${table}\nWhich of these is it? "whatnot_report" (a Whatnot sales or financial report), "bank_lines" (a bank or credit card statement: date, description, amount), "inventory" (a list of items owned), "purchases" (stock purchases: supplier, date, cost), "sales" (items sold: item number, date, price), or "none" if it is none of these or you can't tell.
+Return JSON: {"route": {"value": ..., "confidence": "high"|"medium"|"low"}, "reason": a short reason}.`,
+  }, SheetGuessSchema, opts);
+}
+
 export type AiTestResult =
   | { ok: true; model: string; reply: string; inputTokens: number; outputTokens: number; ms: number; attempts: number }
   | { ok: false; reason: "not_configured" | "failed"; message: string; status?: number | null; ms?: number; attempts?: number; limited?: boolean };

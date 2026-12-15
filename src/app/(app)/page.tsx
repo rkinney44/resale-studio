@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { FileUp } from "lucide-react";
 import { redirect } from "next/navigation";
 import { firstRunState } from "@/server/intake";
 import { needsReviewCount } from "@/server/whatnot";
@@ -142,6 +143,14 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ d
           </Link>
         </div>
       </header>
+
+      {ctx.canFin && ctx.isAdmin && (
+        <Link href="/inbox" className="flex min-h-16 items-center gap-3 rounded-[var(--radius-card)] border border-taupe-soft bg-paper px-4 py-3 shadow-[var(--shadow-soft)] hover:bg-ivory-deep animate-rise">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-blush-soft"><FileUp className="h-5 w-5 text-blush-deep" aria-hidden /></span>
+          <span className="min-w-0 flex-1"><span className="block font-medium">Add from a file</span><span className="block text-sm text-charcoal-soft">Receipts, reports, statements. You check everything before it is saved.</span></span>
+          <span className="shrink-0 rounded-full bg-charcoal px-4 py-2 text-sm font-medium text-ivory">Add</span>
+        </Link>
+      )}
 
       {whatnotReview > 0 && (
         <Notice tone="amber" title={`${num(whatnotReview)} Whatnot ${whatnotReview === 1 ? "row needs" : "rows need"} a look`}>

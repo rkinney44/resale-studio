@@ -2,8 +2,9 @@
 // What "finish this job" means for each kind of waiting work. Every handler sends the job's idempotency key.
 import { uploadPhoto } from "@/app/(app)/photo/actions";
 import { uploadReceiptAction } from "@/app/(app)/purchases/actions";
+import { uploadInboxAction, type QueuedUpload } from "@/app/(app)/inbox/actions";
 import { queuedAssignBin, queuedScanPack, queuedScanPick, type QueuedResult } from "./actions";
-import { makeCopies } from "./copies";
+import { isHeic, makeCopies } from "./copies";
 import type { Handler, HandlerResult } from "./queue";
 import { MAX_UPLOAD_BYTES, TOO_LARGE_MESSAGE, UploadError, prepareUploads } from "@/lib/upload-client";
 
@@ -57,7 +58,42 @@ export const receiptHandler: Handler = async (job, io) => {
   return { ok: false, retry: /Something went wrong/.test(r.error), error: r.error };
 };
 
+/**
+ * "Add from a file": send one file and return the server's answer. Used by the inbox screen directly and by the queue.
+ * Safe to repeat: the server recognises the key and the file's contents, so a retry after a lost answer never adds the
+ * file twice. For a HEIC or very large photo a small JPEG copy is made on the phone and sent along, only so the file can
+ * be shown and read; the original is sent untouched.
+ */
+export async function sendInboxFile(file: File, idempotencyKey: string, onProgress?: (loaded: number, total: number) => void): Promise<QueuedUpload> {
+  if (file.size > MAX_UPLOAD_BYTES) return { ok: false, retry: false, error: TOO_LARGE_MESSAGE };
+  const fd = new FormData();
+  fd.set("file", file); fd.set("idem", idempotencyKey);
+  if (/^image\//.test(file.type) || isHeic(file)) {
+    const heic = isHeic(file);
+    if (heic || file.size > 4_000_000) {
+      const copies = await makeCopies(file).catch(() => null);
+      const copy = heic ? copies?.view ?? copies?.ai : copies?.ai;
+      if (copy) fd.set("preview", new File([copy], "preview.jpg", { type: "image/jpeg" }));
+    }
+  }
+  onProgress?.(0, file.size);
+  try { await prepareUploads(fd, { onProgress: (p) => onProgress?.(p.loaded, p.total) }); }
+  catch (e) {
+    if (e instanceof UploadError) return { ok: false, retry: e.retryable || e.signedOut, signedOut: e.signedOut, error: e.message };
+    return { ok: false, retry: true, error: "The upload didn't finish. It will try again by itself." };
+  }
+  try { return await uploadInboxAction(fd); }
+  catch { return { ok: false, retry: true, error: "The upload didn't finish. It will try again by itself." }; } // no answer came back
+}
+
+export const inboxHandler: Handler = async (job, io) => {
+  if (!job.blob) return { ok: false, retry: false, error: "The file is no longer on this device, so it can't be uploaded. Please add it again." };
+  const r = await sendInboxFile(new File([job.blob], job.blobName || "file", { type: job.blobType || job.blob.type }), job.idempotencyKey, io.onProgress);
+  return r.ok ? { ok: true } : { ok: false, retry: r.retry, signedOut: r.signedOut, error: r.error };
+};
+
 export const handlers: Record<string, Handler> = {
+  inbox: inboxHandler,
   photo: photoHandler,
   receipt: receiptHandler,
   assign_bin: async (job) => fromAction(await queuedAssignBin({ itemCode: s(job.payload.itemCode), binCode: s(job.payload.binCode), idempotencyKey: job.idempotencyKey })),

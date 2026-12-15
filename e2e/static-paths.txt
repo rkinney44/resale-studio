@@ -72,3 +72,7 @@
 /work
 /work/minutes
 /work/run
+/inbox
+/inbox?tab=saved
+/inbox?tab=set_aside
+/inbox?tab=failed

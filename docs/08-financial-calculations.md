@@ -48,6 +48,21 @@ Each physical item carries its own cost. When that item sells, that item's cost 
 
 Correcting a purchase (any amount or date, with a reason) re-spreads its cost over its items, and sales already recorded follow. A purchase can be deleted only when it has no items in it.
 
+## Entries added from a file
+
+**Add from a file** (`/inbox`, `src/server/inbox.ts`) never computes money of its own. Each saved entry goes through the same function as the screen it stands for, so every formula on this page applies unchanged:
+
+| Entry | Written by | Notes |
+|---|---|---|
+| Purchase | `purchases.verifyReceipt` (which calls `createPurchase`) | Same "items + shipping + tax - discounts = total" check, to the cent. Unknown cost stays NULL. The file becomes the purchase's receipt. |
+| Expense | `accounting.createExpense` | The file is linked as the expense's document. |
+| Payout, owner money, sales tax payment | `createPayout`, `createOwnerEntry`, `createTaxRemittance` | |
+| Sale | `core.recordSale` | Bound to a unit only when exactly one available unit matches by item number or exact title. Several identical units: recorded with no unit (cost unknown until it is scanned at packing). No match: not recorded; a Needs Review item is raised instead. Fees are recorded as actual fees only when she confirms they are printed on the document; otherwise the usual estimate from the marketplace's fee settings applies and the sale is marked as estimated. Sales tax not on the document is stored as unknown (NULL), not 0. |
+| Refund | `core.recordRefund` | Matched by order number, then by an exact buyer-paid amount within 120 days before the refund date. More than one candidate, or none: not recorded; a Needs Review item is raised. No restock unless ticked. |
+| Bank statement, Whatnot report, CSV import | The existing importers, unchanged | The inbox only hands the stored file to the importer's preview. |
+
+AI readings are stored only as suggestions on the inbox entry. No amount is ever taken from AI without a person saving it, and the AI is told to copy printed amounts only, never to add them up.
+
 ## Per sale
 
 | Figure | Formula |

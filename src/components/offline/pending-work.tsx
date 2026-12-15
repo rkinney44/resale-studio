@@ -15,10 +15,11 @@ export function usePendingWork(): Snapshot { return useSyncExternalStore(subscri
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 function summary(s: Snapshot): string {
   const live = s.jobs.filter((j) => j.state !== "failed");
-  const photos = live.filter((j) => j.kind === "photo").length, receipts = live.filter((j) => j.kind === "receipt").length, other = live.length - photos - receipts;
+  const photos = live.filter((j) => j.kind === "photo").length, receipts = live.filter((j) => j.kind === "receipt").length, files = live.filter((j) => j.kind === "inbox").length, other = live.length - photos - receipts - files;
   const parts: string[] = [];
   if (photos) parts.push(`${plural(photos, "photo", "photos")} waiting to upload`);
   if (receipts) parts.push(`${plural(receipts, "receipt", "receipts")} waiting to upload`);
+  if (files) parts.push(`${plural(files, "file", "files")} waiting to upload`);
   if (other) parts.push(`${plural(other, "scan", "scans")} waiting to send`);
   if (s.failed) parts.push(`${plural(s.failed, "item needs", "items need")} a look`);
   return parts.join(" · ");
