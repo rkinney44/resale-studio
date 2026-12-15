@@ -411,7 +411,7 @@ describe("migration tracking (scripts/migrate.mjs)", () => {
     const m = gen.buildManifest();
     expect(m.migrations.map((x: { filename: string }) => x.filename)).toEqual(readdirSync(path.join(ROOT, "supabase/migrations")).filter((f) => f.endsWith(".sql")).sort());
     expect((await t.asService((tx) => checks.migrationCheck(tx, m))).state).toBe("ok");
-    expect(JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")).scripts.prebuild).toBe("node scripts/gen-migration-manifest.mjs");
+    expect(JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")).scripts.prebuild).toContain("node scripts/gen-migration-manifest.mjs");
   });
 });
 

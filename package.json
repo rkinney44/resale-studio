@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "prebuild": "node scripts/gen-migration-manifest.mjs",
+    "prebuild": "node scripts/gen-migration-manifest.mjs && node scripts/vercel-predeploy.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",

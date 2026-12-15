@@ -1,5 +1,14 @@
 // Central place for environment configuration. Server only. Every variable is documented in .env.example.
 
+// Supabase's Vercel integration keeps the database connection in POSTGRES_URL (and friends). Accept those names so
+// nobody has to copy a database password by hand. Its URLs carry extra query parameters that are not Postgres
+// settings; only sslmode is kept.
+function cleanDbUrl(raw: string): string {
+  try { const u = new URL(raw); const ssl = u.searchParams.get("sslmode"); u.search = ""; if (ssl) u.searchParams.set("sslmode", ssl); return u.toString(); } catch { return raw; }
+}
+if (!process.env.DATABASE_URL && process.env.POSTGRES_URL) process.env.DATABASE_URL = cleanDbUrl(process.env.POSTGRES_URL);
+if (!process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_URL) process.env.NEXT_PUBLIC_SUPABASE_URL = process.env.SUPABASE_URL;
+
 type Env = Record<string, string | undefined>;
 
 const warned = new Set<string>();
