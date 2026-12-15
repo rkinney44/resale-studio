@@ -1,26 +1,43 @@
 @import "tailwindcss";
+@import "@fontsource-variable/fraunces";
+@import "@fontsource-variable/dm-sans";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/* Resale Studio: warm boutique palette */
+@theme {
+  --color-ivory: #faf6ef;
+  --color-ivory-deep: #f3ece0;
+  --color-paper: #fffdf9;
+  --color-blush: #e9cfc6;
+  --color-blush-soft: #f5e6e0;
+  --color-blush-deep: #c9958a;
+  --color-sage: #8fa68a;
+  --color-sage-soft: #e3ebdf;
+  --color-sage-deep: #5d7659;
+  --color-taupe: #b8a898;
+  --color-taupe-soft: #e8e0d6;
+  --color-taupe-deep: #86776a;
+  --color-charcoal: #33302d;
+  --color-charcoal-soft: #6b655f;
+  --color-amber: #c99a4b;
+  --color-amber-soft: #f6ead2;
+  --color-rose: #b5594f;
+  --color-rose-soft: #f6dedb;
+  --font-sans: "DM Sans Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Fraunces Variable", ui-serif, Georgia, serif;
+  --radius-card: 1.25rem;
+  --shadow-soft: 0 1px 2px rgb(51 48 45 / 0.04), 0 8px 24px -12px rgb(51 48 45 / 0.12);
+  --animate-rise: rise 0.35s ease-out both;
+  --animate-pop: pop 0.25s ease-out both;
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @keyframes pop { 0% { transform: scale(0.96); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
-
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
-}
+html { background: var(--color-ivory); color: var(--color-charcoal); -webkit-tap-highlight-color: transparent; }
+body { font-family: var(--font-sans); font-size: 16px; }
+h1, h2, .font-display { font-family: var(--font-display); letter-spacing: -0.01em; }
+input, select, textarea { font-size: 16px; } /* stops iOS from zooming on focus */
+:focus-visible { outline: 2px solid var(--color-sage-deep); outline-offset: 2px; }
+.safe-bottom { padding-bottom: calc(env(safe-area-inset-bottom) + 0.5rem); }
+.safe-top { padding-top: env(safe-area-inset-top); }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+@media print { .no-print { display: none !important; } html, body { background: #fff; } }

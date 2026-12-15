@@ -1,0 +1,14 @@
+import { signOut } from "@/lib/auth";
+import { redirect } from "next/navigation";
+import { Button } from "@/components/ui";
+
+export default function NotInvited() {
+  async function out() { "use server"; await signOut(); redirect("/login"); }
+  return (
+    <main className="mx-auto flex min-h-dvh max-w-sm flex-col justify-center px-6 text-center">
+      <h1 className="font-display text-3xl">Almost there</h1>
+      <p className="mt-2 text-charcoal-soft">Your sign-in works, but the owner hasn&apos;t added you to the studio yet. Ask her to add you under Team.</p>
+      <form action={out} className="mt-6"><Button variant="secondary">Sign out</Button></form>
+    </main>
+  );
+}

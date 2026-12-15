@@ -1,0 +1,4 @@
+item_number,product name,brand,model,category,subcategory,upc,size,color,condition,defects,shelf,purchase number,quantity,cost,notes,external key
+,Wrap Midi Dress,Lulus,Heart of Marigold,Dresses,Midi,,M,Sage,new with tags,,A-03-02,LOT-000012,3,18.50,"Example: makes 3 separate items, each with its own new number",
+,Vintage Band Tee,,,Tops,T-shirts,,L,Black,good,Small hole at hem,A-03-02,,1,,Example: cost left empty because it is not known yet,
+ITM-000245,Leather Crossbody Bag,Coach,,Bags,Crossbody,,,Tan,like new,,B-01-01,,1,42.00,Example: this item already wears label ITM-000245,
