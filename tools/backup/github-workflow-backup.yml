@@ -1,0 +1,85 @@
+# Scheduled off-site backup of Resale Studio, stored as an ENCRYPTED workflow artifact.
+#
+# NOT INSTALLED. This file lives in tools/backup/ on purpose. To switch it on, the person who looks after the
+# repository copies it to .github/workflows/backup.yml and adds three repository secrets
+# (Settings, Secrets and variables, Actions):
+#
+#   RESALE_BACKUP_URL         the production address, for example https://studio.example.com
+#   RESALE_BACKUP_TOKEN       the backup token the owner makes under More, Import & Export, Full backup
+#   RESALE_BACKUP_PASSPHRASE  a long passphrase of your own. KEEP A COPY IN A PASSWORD MANAGER: without it the
+#                             artifacts cannot be opened by anyone, including you.
+#
+# What it does: downloads every part of a full backup (database and every stored file), checks every checksum,
+# packs the folder, encrypts it with the passphrase (AES-256) and uploads only the encrypted file.
+# The unencrypted backup never leaves the runner, and the runner is thrown away after the job.
+#
+# Limits to know (check current terms for your GitHub plan): artifacts are kept for a limited number of days
+# (retention-days below; GitHub caps the maximum), and private repositories have a storage and minutes allowance.
+# So this covers "recent daily copies". Long-lived monthly copies belong on a computer or drive you control
+# (see docs/09-backup-and-recovery.md, "Automatic off-site backups").
+#
+# To get a backup back:   download the artifact, then
+#   gpg --batch --pinentry-mode loopback --passphrase "<passphrase>" --decrypt resale-backup.tar.gz.gpg | tar -xz
+#   node tools/backup/pull.mjs --check <the folder that appears>
+#
+# Status: Built, not yet run. No GitHub repository existed when this was written.
+name: Off-site backup
+
+on:
+  schedule:
+    - cron: "17 9 * * *"   # every day at 09:17 UTC (early morning in US Central). Scheduled runs can start late.
+  workflow_dispatch: {}     # and by hand from the Actions tab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offsite-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/backup
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download and verify a full backup
+        env:
+          RESALE_BACKUP_URL: ${{ secrets.RESALE_BACKUP_URL }}
+          RESALE_BACKUP_TOKEN: ${{ secrets.RESALE_BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/backup"
+          # exit code 3 means complete, with a warning that some stored file could not be read on the server:
+          # the backup is still kept, and the job is marked failed afterwards so someone looks.
+          code=0
+          node tools/backup/pull.mjs --dest "$RUNNER_TEMP/backup" --no-prune || code=$?
+          echo "PULL_EXIT=$code" >> "$GITHUB_ENV"
+          if [ "$code" != "0" ] && [ "$code" != "3" ]; then exit "$code"; fi
+      - name: Encrypt
+        env:
+          PASSPHRASE: ${{ secrets.RESALE_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$PASSPHRASE" || { echo "RESALE_BACKUP_PASSPHRASE is not set. Refusing to upload an unencrypted backup."; exit 1; }
+          cd "$RUNNER_TEMP/backup"
+          tar -cz . | gpg --batch --yes --pinentry-mode loopback --passphrase "$PASSPHRASE" --symmetric --cipher-algo AES256 -o "$RUNNER_TEMP/resale-backup.tar.gz.gpg"
+          rm -rf "$RUNNER_TEMP/backup"
+          ls -l "$RUNNER_TEMP/resale-backup.tar.gz.gpg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resale-backup-${{ github.run_id }}
+          path: ${{ runner.temp }}/resale-backup.tar.gz.gpg
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+      - name: Fail the run if the backup carried a warning
+        if: env.PULL_EXIT == '3'
+        run: |
+          echo "The backup is complete and uploaded, but some stored file could not be read on the server. See the pull step's WARNING lines."
+          exit 1

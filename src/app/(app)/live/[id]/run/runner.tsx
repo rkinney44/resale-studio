@@ -7,23 +7,16 @@ import { cn } from "@/lib/cn";
 import { classifyScan } from "@/lib/codes";
 import { fmtCents, parseCents } from "@/lib/money";
 import { conditionLabel, type Line } from "../../shared";
-import { endShowAction, resultAction, soldAction, undoSoldAction } from "../../actions";
+import { endShowAction } from "../../actions";
+import { addOp, adoptOldOutbox, liveQueue, opOf, type LiveOp, type LiveResult } from "./live-queue";
 
 type Totals = { sold: number; unsold: number; remaining: number; revenueCents: number; profitCents: number; profitUnknown: number };
-// One thing waiting to be saved. The screen moves on right away; these are sent in order and retried until the server answers.
-type Op =
-  | { key: string; kind: "sold"; showItemId: string; price: string; buyer: string; orderRef: string; prev: Line["result"] }
-  | { key: string; kind: "result"; showItemId: string; result: "unsold" | "skipped" | "queued"; prev: Line["result"] }
-  | { key: string; kind: "undo"; showItemId: string; prev: Line["result"]; prevPrice: number | null };
-
-const outboxKey = (id: string) => `rs_live_outbox_${id}`;
+// One thing waiting to be saved. The screen moves on right away; these are kept on the device (live-queue.ts) and sent in order until the server answers.
+type Op = LiveOp;
 
 type Props = { showId: string; title: string; initialLines: Line[]; canFin: boolean; initialTotals: Totals | null };
 const noop = () => () => {};
 const watchOnline = (cb: () => void) => { window.addEventListener("online", cb); window.addEventListener("offline", cb); return () => { window.removeEventListener("online", cb); window.removeEventListener("offline", cb); }; };
-function savedOutbox(showId: string): Op[] {
-  try { const v = JSON.parse(localStorage.getItem(outboxKey(showId)) ?? "[]"); return Array.isArray(v) ? (v as Op[]) : []; } catch { return []; }
-}
 
 /** The show screen keeps unsent changes in the browser, so it only starts once the browser is ready to read them back. */
 export function Runner(props: Props) {
@@ -34,8 +27,8 @@ export function Runner(props: Props) {
 
 function RunnerInner({ showId, title, initialLines, canFin, initialTotals }: Props) {
   // anything still waiting to save from before a reload is put back, so a refresh mid-show loses nothing
-  const [outbox, setOutbox] = useState<Op[]>(() => savedOutbox(showId));
-  const [lines, setLines] = useState<Line[]>(() => { const saved = savedOutbox(showId); return initialLines.map((l) => { const op = [...saved].reverse().find((o) => o.showItemId === l.showItemId); return op ? applyOp(l, op) : l; }); });
+  const [outbox, setOutbox] = useState<Op[]>([]);
+  const [lines, setLines] = useState<Line[]>(initialLines);
   const [idx, setIdx] = useState(() => { const i = lines.findIndex((l) => l.result === "queued" || l.result === "current"); return i >= 0 ? i : Math.max(0, lines.findIndex((l) => l.result === "skipped")); });
   const [finished, setFinished] = useState(() => !lines.some((l) => ["queued", "current", "skipped"].includes(l.result)));
   const [totals, setTotals] = useState<Totals | null>(initialTotals);
@@ -44,35 +37,39 @@ function RunnerInner({ showId, title, initialLines, canFin, initialTotals }: Pro
   const [banner, setBanner] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const online = useSyncExternalStore(watchOnline, () => navigator.onLine, () => true);
-  const sending = useRef(false);
-  useEffect(() => { localStorage.setItem(outboxKey(showId), JSON.stringify(outbox)); }, [outbox, showId]);
-
-  // send the oldest waiting change; on a dropped connection wait and try again, on a "no" from the server put the item back
+  const adopted = useRef(false);
+  // the waiting list lives on this device (IndexedDB) through reloads and restarts; taps saved before a reload are put back on screen
   useEffect(() => {
-    if (sending.current || outbox.length === 0) return;
-    const op = outbox[0];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    sending.current = true;
+    let off = () => {};
+    let alive = true;
+    const onResult = (e: Event) => {
+      const r = (e as CustomEvent<LiveResult>).detail;
+      if (r.showId !== showId) return;
+      if (r.ok) { if (r.totals) setTotals(r.totals as Totals); return; }
+      const op = r.op;
+      setBanner(r.error ?? "That change wasn't saved.");
+      setLines((ls) => ls.map((l) => (l.showItemId === op.showItemId ? { ...l, result: op.prev as Line["result"], soldPriceCents: op.kind === "undo" ? op.prevPrice : op.kind === "sold" ? null : l.soldPriceCents } : l)));
+      setFinished(false);
+    };
+    window.addEventListener("rs-live-result", onResult);
     (async () => {
-      try {
-        const r = op.kind === "sold" ? await soldAction(showId, op.showItemId, { price: op.price, buyer: op.buyer, orderRef: op.orderRef })
-          : op.kind === "result" ? await resultAction(showId, op.showItemId, op.result)
-          : await undoSoldAction(showId, op.showItemId);
-        sending.current = false; setRetrying(false);
-        if (r.ok) { if (r.data.totals) setTotals(r.data.totals); }
-        else {
-          setBanner(r.error);
-          setLines((ls) => ls.map((l) => (l.showItemId === op.showItemId ? { ...l, result: op.prev, soldPriceCents: op.kind === "undo" ? op.prevPrice : op.kind === "sold" ? null : l.soldPriceCents } : l)));
-          setFinished(false);
-        }
-        setOutbox((o) => o.filter((x) => x.key !== op.key));
-      } catch {
-        setRetrying(true);
-        timer = setTimeout(() => { sending.current = false; setOutbox((o) => [...o]); }, 4000);
-      }
+      await adoptOldOutbox(showId).catch(() => {});
+      if (!alive) return;
+      const q = liveQueue();
+      off = q.subscribe((snap) => {
+        if (!snap.ready) return;
+        const mine = snap.jobs.filter((j) => j.payload.showId === showId);
+        const open = mine.filter((j) => j.state !== "failed").map(opOf);
+        setOutbox(open);
+        setRetrying(!!snap.paused || mine.some((j) => j.attempts > 0 && j.state !== "failed"));
+        if (!adopted.current) { adopted.current = true; setLines((ls) => ls.map((l) => { const op = [...open].reverse().find((o) => o.showItemId === l.showItemId); return op ? applyOp(l, op) : l; })); }
+        // a final "no" from the server was shown and put back on screen (onResult); it leaves the list
+        for (const j of mine) if (j.state === "failed") void q.remove(j.id);
+      });
+      void q.kick();
     })();
-    return () => { if (timer) { clearTimeout(timer); sending.current = false; } };
-  }, [outbox, showId]);
+    return () => { alive = false; off(); window.removeEventListener("rs-live-result", onResult); };
+  }, [showId]);
 
   const cur = lines[idx];
   const next = useMemo(() => {
@@ -92,6 +89,7 @@ function RunnerInner({ showId, title, initialLines, canFin, initialTotals }: Pro
     setBanner(null);
     const ls = lines.map((l) => (l.showItemId === op.showItemId ? applyOp(l, op) : l));
     setLines(ls); setOutbox((o) => [...o, op]);
+    addOp(showId, op).catch(() => setBanner("This device couldn't save that tap. Check the connection and tap it again."));
     if (op.kind === "sold" || (op.kind === "result" && op.result !== "queued")) advance(ls, idx);
   };
   const key = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -216,7 +214,7 @@ function RunnerInner({ showId, title, initialLines, canFin, initialTotals }: Pro
       {sheet === "end" && (
         <Overlay title="End the show?" onClose={() => setSheet(null)}>
           <p className="text-lg text-charcoal-soft">{counts.left > 0 ? `${counts.left} ${counts.left === 1 ? "item hasn't" : "items haven't"} come up yet. ` : ""}Anything that didn&apos;t sell goes back to available inventory. You&apos;ll wrap up on the next screen.</p>
-          <form action={async () => { localStorage.removeItem(outboxKey(showId)); const r = await endShowAction(showId); if (r && !r.ok) { setBanner(r.error); setSheet(null); } }} className="mt-4 flex gap-3">
+          <form action={async () => { const r = await endShowAction(showId); if (r && !r.ok) { setBanner(r.error); setSheet(null); } }} className="mt-4 flex gap-3">
             <button type="button" onClick={() => setSheet(null)} className="h-14 flex-1 rounded-full border border-taupe-soft text-lg">Keep going</button>
             <button type="submit" className="h-14 flex-1 rounded-full bg-charcoal text-lg text-ivory">End the show</button>
           </form>

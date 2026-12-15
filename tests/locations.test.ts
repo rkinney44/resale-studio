@@ -344,3 +344,151 @@ describe("photography mode", () => {
     await expect(t.asUser(owner, (tx) => photos.applySuggestion(tx, { suggestionId: s2.id, accept: { brand: "X" } }))).rejects.toThrow(/dismissed/);
   });
 });
+
+// ------------------------------------------------------------------------------------------------------------
+// Wave 2: capacity at the most specific level, shelf order, counts that survive a reload, reporting an item missing
+// ------------------------------------------------------------------------------------------------------------
+
+describe("space is counted once, at the most specific level that has a limit", () => {
+  it("does not double count when a shelf and its bins both have limits", async () => {
+    const before = (await t.asUser(assistant, (tx) => loc.storageOverview(tx))).totals;
+    // unit K: one shelf of 3 bins holding 10 each
+    await t.asUser(assistant, (tx) => loc.createUnit(tx, { unit: "K", shelves: 1, binsPerShelf: 3, capacity: 10 }));
+    const mid = (await t.asUser(assistant, (tx) => loc.storageOverview(tx))).totals;
+    expect(mid.capacity - before.capacity).toBe(30);
+    // now she also types a limit on the shelf itself (30), and on the whole unit (40)
+    await t.asUser(assistant, async (tx) => { await loc.updateLocation(tx, await idOf("K-01"), { name: null, capacity: 30 }); await loc.updateLocation(tx, await idOf("K"), { name: null, capacity: 40 }); });
+    const fresh = await t.asUser(owner, (tx) => core.createItems(tx, { count: 6, quickName: "Capacity thing", userId: owner }));
+    await t.asUser(owner, async (tx) => {
+      await core.moveItems(tx, fresh.slice(0, 4).map((i) => i.id), await idOf("K-01-01"));
+      await core.moveItems(tx, [fresh[4].id], await idOf("K-01")); // one sitting loose on the shelf, outside any bin
+    });
+    const after = (await t.asUser(assistant, (tx) => loc.storageOverview(tx))).totals;
+    expect(after.capacity - before.capacity).toBe(30);                 // was 100 (30 + 30 + 40) before the fix
+    expect(after.occupied - before.occupied).toBe(4);                  // items in the bins whose limits count
+    expect(after.available - before.available).toBe(26);
+    expect(after.spotsWithoutLimit - before.spotsWithoutLimit).toBe(1); // the loose item on the shelf has no limit that applies to it
+
+    // the same rule, directly
+    const L = (id: string, parent: string | null, capacity: number | null, count: number, kind = "bin") => ({ id, parent_id: parent, capacity, count, kind: kind as never });
+    expect(loc.capacityTotals([L("u", null, 40, 0, "unit"), L("s", "u", 30, 1, "shelf"), L("b1", "s", 10, 4), L("b2", "s", 10, 0), L("b3", "s", 10, 12)]))
+      .toEqual({ capacity: 30, occupied: 16, available: 16, spotsWithoutLimit: 1 });
+    // a limit on the shelf only (bins have none) counts at the shelf; the bins are not "missing a limit" in the total twice
+    expect(loc.capacityTotals([L("s", null, 30, 2, "shelf"), L("b1", "s", null, 5), L("b2", "s", null, 0)]))
+      .toMatchObject({ capacity: 30, occupied: 2, available: 28 });
+    // mixed: one bin with a limit makes the shelf's own limit step aside
+    expect(loc.capacityTotals([L("s", null, 30, 0, "shelf"), L("b1", "s", 12, 3), L("b2", "s", null, 9)]))
+      .toEqual({ capacity: 12, occupied: 3, available: 9, spotsWithoutLimit: 1 });
+
+    // the shelf's own page now reflects what is in its bins, not just what sits loose on it
+    const shelf = await t.asUser(assistant, (tx) => loc.locationDetail(tx, "K-01"));
+    expect(shelf!.rollup).toMatchObject({ count: 5, capacity: 30, occupied: 4, available: 26 });
+    const unit = await t.asUser(assistant, (tx) => loc.locationDetail(tx, "K"));
+    expect(unit!.rollup).toMatchObject({ count: 5, capacity: 30 });
+    // and the map's unit total follows the same rule
+    const map = loc.buildMap((await t.asUser(assistant, (tx) => loc.storageOverview(tx))).locations);
+    expect(map.units.find((u) => u.unit.code === "K")).toMatchObject({ count: 5, capacity: 30 });
+  });
+});
+
+describe("shelf order", () => {
+  it("sorts A-2 before A-10 in the database and in the browser helper", async () => {
+    await t.asUser(assistant, async (tx) => { for (const code of ["N-10", "N-2", "N-1", "N-2-10", "N-2-9", "N-100"]) await loc.createPlace(tx, { code, kind: "bin" }); });
+    const want = ["N-1", "N-2", "N-2-9", "N-2-10", "N-10", "N-100"];
+    const spots = (await t.asUser(assistant, (tx) => loc.holdingSpots(tx))).map((s) => s.code).filter((c) => c.startsWith("N-"));
+    expect(spots).toEqual(want);
+    expect((await t.asUser(assistant, (tx) => loc.storageOverview(tx))).locations.map((l) => l.code).filter((c) => c.startsWith("N-"))).toEqual(want);
+    // plain text order, the old behavior, gets it wrong
+    expect([...want].sort()).not.toEqual(want);
+    expect([...want].reverse().sort(loc.naturalCompare)).toEqual(want);
+    expect(loc.naturalKey("a-2")).toBe("A-0000000002");
+    // the helper other modules can drop into an ORDER BY
+    const viaHelper = await t.asUser(assistant, async (tx) => (await tx`select l.code from locations l where l.code like 'N-%' order by ${loc.binOrder(tx, "l.code")}`).map((r) => r.code));
+    expect(viaHelper).toEqual(want);
+    const viaSql = await t.asUser(assistant, async (tx) => (await tx`select code from locations where code like 'N-%' order by app.natural_key(code) collate "C"`).map((r) => r.code));
+    expect(viaSql).toEqual(want);
+    // the app's own zero padded codes keep their order
+    expect(["A-03-02", "A-03-10", "A-10-01", "A-02-01"].sort(loc.naturalCompare)).toEqual(["A-02-01", "A-03-02", "A-03-10", "A-10-01"]);
+    // bin labels print in shelf order too
+    const labels = await import("@/server/labels");
+    expect((await t.asUser(assistant, (tx) => labels.loadLocationLabels(tx, ["N-10", "N-2", "N-1"]))).map((l) => l.code)).toEqual(["N-1", "N-2", "N-10"]);
+  });
+});
+
+describe("a count in progress survives a reload or a different device", () => {
+  it("keeps the draft in the database, picks it up again, and finishes it as one record", async () => {
+    const binId = await idOf("N-1");
+    const three = await t.asUser(owner, (tx) => core.createItems(tx, { count: 3, quickName: "Counted thing", userId: owner }));
+    await t.asUser(owner, async (tx) => { await core.moveItems(tx, three.map((i) => i.id), binId); });
+
+    const d1 = await t.asUser(fulfill, (tx) => loc.startAuditDraft(tx, binId, fulfill)); // someone who picks and packs can count
+    expect(d1).toMatchObject({ location: { code: "N-1" }, scanned: [] });
+    expect(await t.asUser(fulfill, (tx) => loc.saveAuditDraft(tx, d1.auditId, fulfill, [three[0].item_code, three[0].item_code, " ", three[1].item_code]))).toBe(2);
+
+    // "a different device": a brand new request with no browser state at all
+    const again = await t.asUser(fulfill, (tx) => loc.openAuditDraft(tx, fulfill));
+    expect(again).toMatchObject({ auditId: d1.auditId, location: { id: binId, code: "N-1" }, scanned: [three[0].item_code, three[1].item_code] });
+    expect((await t.asUser(fulfill, (tx) => loc.openAuditDraft(tx, fulfill, "n-1")))!.auditId).toBe(d1.auditId);
+    expect(await t.asUser(fulfill, (tx) => loc.openAuditDraft(tx, fulfill, "N-2"))).toBeNull();
+    // starting the same bin again carries on rather than starting a second count
+    expect((await t.asUser(fulfill, (tx) => loc.startAuditDraft(tx, binId, fulfill))).auditId).toBe(d1.auditId);
+    // it is hers: nobody else picks it up or overwrites it
+    expect(await t.asUser(assistant, (tx) => loc.openAuditDraft(tx, assistant))).toBeNull();
+    await expect(t.asUser(assistant, (tx) => loc.saveAuditDraft(tx, d1.auditId, assistant, []))).rejects.toThrow(/belongs to someone else/);
+    // an unfinished count is not shown as a finished one
+    expect((await t.asUser(owner, (tx) => loc.recentAudits(tx, 50))).some((a) => a.id === d1.auditId)).toBe(false);
+    expect((await t.asUser(owner, (tx) => loc.locationDetail(tx, "N-1")))!.lastAudit).toBeNull();
+
+    const result = await t.asUser(fulfill, (tx) => loc.saveAudit(tx, { locationId: binId, scanned: again!.scanned, userId: fulfill, auditId: d1.auditId }));
+    expect(result.auditId).toBe(d1.auditId);
+    expect([result.expected, result.found.length, result.missing.map((m) => m.item_code)]).toEqual([3, 2, [three[2].item_code]]);
+    const rows = await t.asUser(owner, (tx) => tx`select finished_at, expected, found, missing, detail ->> 'status' as status from inventory_audits where location_id = ${binId}`);
+    expect(rows.length).toBe(1); // the draft became the record; no second row
+    expect(rows[0]).toMatchObject({ expected: 3, found: 2, missing: 1, status: "finished" });
+    expect(await t.asUser(fulfill, (tx) => loc.openAuditDraft(tx, fulfill))).toBeNull();
+    await expect(t.asUser(fulfill, (tx) => loc.saveAuditDraft(tx, d1.auditId, fulfill, ["x"]))).rejects.toThrow(/already finished/);
+    expect((await t.asUser(owner, (tx) => loc.recentAudits(tx, 50))).find((a) => a.id === d1.auditId)).toMatchObject({ expected: 3, found: 2, missing: 1 });
+
+    // giving up on a count leaves a trace but nothing that looks like a result
+    const n2 = await idOf("N-2");
+    const d2 = await t.asUser(photographer, (tx) => loc.startAuditDraft(tx, n2, photographer));
+    await t.asUser(photographer, (tx) => loc.discardAuditDraft(tx, d2.auditId, photographer));
+    expect(await t.asUser(photographer, (tx) => loc.openAuditDraft(tx, photographer))).toBeNull();
+    expect((await t.asUser(owner, (tx) => loc.recentAudits(tx, 50))).some((a) => a.id === d2.auditId)).toBe(false);
+  });
+});
+
+describe("anyone on the floor can report an item missing, and nothing more", () => {
+  it("lets a fulfillment assistant and a photographer report, creating the to-do and heads-up once", async () => {
+    const four = await t.asUser(owner, (tx) => core.createItems(tx, { count: 4, quickName: "Might vanish", userId: owner }));
+    await t.asUser(owner, async (tx) => { await tx`update items set status = 'sold' where id = ${four[1].id}`; await tx`update items set status = 'shipped' where id = ${four[3].id}`; });
+    // before the fix these roles got "not allowed" (they cannot add to-dos); now they can report
+    expect(await t.asUser(fulfill, (tx) => loc.markMissing(tx, [four[0].id, four[1].id, four[3].id], { locationCode: "N-1" }))).toBe(2); // a shipped item is not "missing"
+    expect(await t.asUser(photographer, (tx) => loc.markMissing(tx, [four[2].id]))).toBe(1);
+    expect(await statusOf(four[0].id)).toBe("missing"); expect(await statusOf(four[3].id)).toBe("shipped");
+    const tasks = await t.asUser(owner, (tx) => tx`select item_id, kind, urgency, detail, status from tasks where item_id in ${tx(four.map((f) => f.id))} order by created_at`);
+    expect(tasks.map((x) => [x.item_id, x.kind, x.urgency])).toEqual([[four[0].id, "missing_item", "normal"], [four[1].id, "missing_item", "urgent"], [four[2].id, "missing_item", "normal"]]);
+    expect(tasks[0].detail).toMatch(/last recorded in N-1/); expect(tasks[1].detail).toMatch(/sold and waiting to ship/);
+    // reporting again changes nothing
+    expect(await t.asUser(fulfill, (tx) => loc.markMissing(tx, [four[0].id]))).toBe(0);
+    expect((await t.asUser(owner, (tx) => tx`select 1 from tasks where item_id = ${four[0].id}`)).length).toBe(1);
+    const notes = await t.asUser(owner, (tx) => tx`select dedupe_key, link from notifications where kind = 'missing_inventory' and link = ${`/inventory/${four[0].item_code}`}`);
+    expect(notes.length).toBe(1);
+    const today = (await t.asUser(owner, (tx) => tx`select app.today()::text as d`))[0].d;
+    expect(notes[0].dedupe_key).toBe(`missing:${four[0].id}:${today}`); // dated by the business's calendar, not the server's
+
+    // the permission is narrow: these roles still cannot add to-dos or heads-ups directly, or delete anything
+    await expect(t.asUser(fulfill, (tx) => tx`insert into tasks (kind, title) values ('custom', 'x')`)).rejects.toThrow();
+    await expect(t.asUser(photographer, (tx) => tx`insert into notifications (kind, title) values ('x', 'y')`)).rejects.toThrow();
+    // and people who never touch stock cannot use it at all
+    const accountant = await t.makeUser("accountant"), off = await t.makeUser("fulfillment_assistant", { active: false });
+    for (const who of [accountant, off]) await expect(t.asUser(who, (tx) => loc.markMissing(tx, [four[0].id]))).rejects.toThrow(/not allowed/);
+    // hostile input is just ignored
+    expect(await t.asUser(fulfill, (tx) => loc.markMissing(tx, ["'; drop table items; --", "nope"]))).toBe(0);
+    // found again by scanning it into a bin: back in stock, to-do closed
+    const foundBin = await t.asUser(owner, async (tx) => (await tx`insert into locations(code, kind) values ('FOUND-1','bin') returning id`)[0].id as string);
+    await t.asUser(fulfill, (tx) => loc.scanInto(tx, foundBin, four[0].item_code));
+    expect(await statusOf(four[0].id)).toBe("in_stock");
+    expect((await t.asUser(owner, (tx) => tx`select status from tasks where item_id = ${four[0].id}`))[0].status).toBe("done");
+  });
+});

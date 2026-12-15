@@ -7,7 +7,8 @@ import { classifyScan } from "@/lib/codes";
 import { fileUrls } from "@/lib/storage";
 import { UserError, findLocation } from "@/server/core";
 import {
-  archiveLocation, auditExpected, createPlace, createRack, createUnit, markMissing, moveAll, moveHere, saveAudit, scanInto, updateLocation,
+  archiveLocation, auditExpected, createPlace, createRack, createUnit, discardAuditDraft, markMissing, moveAll, moveHere, saveAudit, saveAuditDraft, scanInto,
+  startAuditDraft, updateLocation,
   type AuditItem,
 } from "@/server/locations";
 
@@ -24,6 +25,8 @@ export async function addUnit(_prev: FormState, form: FormData): Promise<FormSta
   })));
   if (!r.ok) return { error: r.error };
   revalidatePath("/locations", "layout");
+  // the same form is shown on the first-run screen; it sends her back there
+  if (text(form.get("next")) === "welcome") redirect(`/welcome?made=${encodeURIComponent(r.data.unit)}&n=${r.data.created}`);
   redirect(`/locations?made=${encodeURIComponent(r.data.unit)}&n=${r.data.created}`);
 }
 
@@ -95,17 +98,34 @@ export async function startCount(raw: string) {
     const data = await ctx.db(async (tx) => {
       const loc = await findLocation(tx, c.value);
       if (!loc) throw new UserError(`${c.value} isn't in the system yet.`);
-      return { loc, expected: await auditExpected(tx, loc.id) };
+      // the count is kept on the server from the first moment, so a reload, a closed tab or another device carries on
+      const draft = await startAuditDraft(tx, loc.id, ctx.userId);
+      return { loc, draft, expected: await auditExpected(tx, loc.id) };
     });
-    return { location: { id: data.loc.id, code: data.loc.code, name: data.loc.name }, expected: await withPhotos(data.expected), startedAt: new Date().toISOString() };
+    return {
+      location: { id: data.loc.id, code: data.loc.code, name: data.loc.name }, expected: await withPhotos(data.expected),
+      startedAt: data.draft.startedAt.toISOString(), auditId: data.draft.auditId, scanned: data.draft.scanned,
+    };
   });
 }
 
-export async function finishCount(locationId: string, scanned: string[], startedAt: string) {
+/** Keep what has been scanned so far. Called after each scan. */
+export async function saveCountDraft(auditId: string, scanned: string[]) {
+  const ctx = await requireUser();
+  return run(() => ctx.db((tx) => saveAuditDraft(tx, String(auditId), ctx.userId, (scanned ?? []).slice(0, 5000).map(String))));
+}
+
+/** Give up on a count that was started. */
+export async function discardCount(auditId: string) {
+  const ctx = await requireUser();
+  return run(() => ctx.db((tx) => discardAuditDraft(tx, String(auditId), ctx.userId)));
+}
+
+export async function finishCount(locationId: string, scanned: string[], startedAt: string, auditId?: string | null) {
   const ctx = await requireUser();
   const r = await run(async () => {
     const started = new Date(startedAt);
-    const res = await ctx.db((tx) => saveAudit(tx, { locationId, scanned: scanned.slice(0, 5000), userId: ctx.userId, startedAt: Number.isNaN(started.getTime()) ? null : started }));
+    const res = await ctx.db((tx) => saveAudit(tx, { locationId, scanned: scanned.slice(0, 5000), userId: ctx.userId, startedAt: Number.isNaN(started.getTime()) ? null : started, auditId: auditId ?? null }));
     return { ...res, found: await withPhotos(res.found), missing: await withPhotos(res.missing), unexpected: await withPhotos(res.unexpected), recovered: await withPhotos(res.recovered) };
   });
   revalidatePath("/locations", "layout");

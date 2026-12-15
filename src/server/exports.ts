@@ -133,12 +133,18 @@ function copyCell(v: unknown, type: string): string {
 const ident = (s: string) => `"${s.replace(/"/g, '""')}"`;
 
 type TableInfo = { name: string; columns: { name: string; type: string; generated: boolean }[] };
+/**
+ * Tables that describe the database itself, not the business: the migration runner's record of applied files.
+ * They are left out of the data download, because loading one database's record into another (restore.sql truncates
+ * and reloads every table it holds) would make the runner believe the wrong migrations had run there.
+ */
+const ENVIRONMENT_TABLES = ["schema_migrations"];
 
 async function listTables(tx: Tx): Promise<TableInfo[]> {
   const cols = await tx<{ table_name: string; column_name: string; data_type: string; is_generated: string }[]>`
     select c.table_name, c.column_name, c.data_type, c.is_generated
     from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name
-    where c.table_schema = 'public' and t.table_type = 'BASE TABLE' order by c.table_name, c.ordinal_position`;
+    where c.table_schema = 'public' and t.table_type = 'BASE TABLE' and c.table_name <> all(${ENVIRONMENT_TABLES}::text[]) order by c.table_name, c.ordinal_position`;
   const out = new Map<string, TableInfo>();
   for (const c of cols) {
     if (!out.has(c.table_name)) out.set(c.table_name, { name: c.table_name, columns: [] });
@@ -189,10 +195,13 @@ async function visibility(tx: Tx): Promise<Map<string, "all" | "some" | "none">>
  * Schema-driven: tables are discovered from the database, so tables added later are included without changing this code.
  * Bytes are handed to `sink` as they are produced, so the zip never sits in memory whole.
  */
-export async function completeExport(tx: Tx, sink: (chunk: Uint8Array) => void, a: { userId?: string | null; drain?: () => Promise<void> } = {}): Promise<Manifest> {
+export async function completeExport(tx: Tx, sink: (chunk: Uint8Array) => void, a: { userId?: string | null; drain?: () => Promise<void>; everything?: boolean } = {}): Promise<Manifest> {
   const zip = new Zip((err, chunk) => { if (err) throw err; sink(chunk); });
   const tables = await listTables(tx);
-  const sees = await visibility(tx);
+  // `everything` is for the owner's download, which the route runs on the server's privileged connection: some tables
+  // hold rows that belong to one person each (their own phone's notification settings, their own work sessions), which
+  // even the owner's sign-in does not read, so an owner download made under row level security could never be complete.
+  const sees = a.everything ? new Map(tables.map((t) => [t.name, "all" as const])) : await visibility(tx);
   const manifest: Manifest = { app: "resale-studio", format: 1, exported_at: new Date().toISOString(), exported_by: a.userId ?? null, complete: true, tables: [], skipped: [], sequences: [], notes: [] };
   for (const t of tables) {
     const v = sees.get(t.name) ?? "none";

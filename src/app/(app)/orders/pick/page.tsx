@@ -1,29 +1,30 @@
 import { can, requireUser } from "@/lib/auth";
 import { fileUrls } from "@/lib/storage";
 import { EmptyState, LinkButton, Notice, PageHeader } from "@/components/ui";
-import { getPickList } from "@/server/orders";
-import { PickClient, type PickRow } from "./pick-client";
+import { pickLines } from "@/server/fulfill";
+import { deadlineOf } from "../_components/deadline";
+import { FulfillScan, type FulfillLine } from "./fulfill-client";
 
 export const metadata = { title: "Picking list" };
 
 export default async function PickPage() {
   const ctx = await requireUser();
-  const list = await ctx.db((tx) => getPickList(tx));
-  const urls = await fileUrls(list.all.map((l) => l.photo_path));
-  const rows: PickRow[] = list.all.map((l, n) => ({
-    saleId: l.sale_id, orderId: l.order_id, itemCode: l.item_code, name: l.display_name, detail: [l.brand, l.size, l.color].filter(Boolean).join(" · "),
-    location: l.location_code, photoUrl: urls[n],
-    orderLabel: `${l.channel_name ?? "Order"}${l.external_order_id ? ` ${l.external_order_id}` : ""}`,
-    shipBy: l.ship_by ? new Date(l.ship_by).toISOString() : null, picked: !!l.pick_scanned_at,
+  const list = await ctx.db((tx) => pickLines(tx));
+  const urls = await fileUrls(list.map((l) => l.photoPath));
+  const lines: FulfillLine[] = list.map((l, n) => ({
+    saleId: l.saleId, orderId: l.orderId, orderLabel: l.orderLabel, deadline: deadlineOf(l.shipBy).text, bound: l.bound, itemCode: l.itemCode, name: l.name,
+    detail: [l.size, l.color].filter(Boolean).join(" · "), bins: l.bins, matching: l.matching, photoUrl: urls[n], picked: l.picked, packed: l.packed, canUnpick: false,
   }));
   const canScan = can(ctx, "fulfill");
+  const open = lines.filter((l) => !l.picked || !l.bound).length;
   return (
     <div>
       <PageHeader title="Picking list" subtitle="In walking order by shelf and bin. Scan each item as you pull it." back="/orders" />
       {!canScan && <div className="mb-4"><Notice tone="blush">Your account can see the picking list but can&apos;t check items off.</Notice></div>}
-      {rows.length === 0
+      {lines.some((l) => !l.bound) && <div className="mb-4"><Notice tone="amber" title="Some lines say “any one of these”">Any matching item will do. Pull one from a bin shown, scan it, and that exact item is tied to the order.</Notice></div>}
+      {open === 0
         ? <EmptyState title="Nothing to pick" body="Every waiting order has been picked. New orders will appear here." action={<LinkButton href="/orders?tab=picked" variant="secondary">See picked orders</LinkButton>} />
-        : <PickClient rows={rows} canScan={canScan} />}
+        : <FulfillScan lines={lines} mode="list" canScan={canScan} />}
     </div>
   );
 }

@@ -3,6 +3,8 @@ import { Camera } from "lucide-react";
 import { requireUser, can } from "@/lib/auth";
 import { Badge, EmptyState, Notice, PageHeader, Row, SectionTitle } from "@/components/ui";
 import { photoQueue } from "@/server/photos";
+import { InstallHelp } from "@/components/offline/install-help";
+import { PendingWork } from "@/components/offline/pending-work";
 import { PhotoStart } from "./photo-start";
 
 export const metadata = { title: "Photos" };
@@ -17,6 +19,7 @@ export default async function PhotoPage({ searchParams }: { searchParams: Promis
     <div>
       <PageHeader title="Photos" subtitle="Scan an item's label and the app walks you through its photos." />
       {doneCode && <div className="mb-4 animate-rise"><Notice tone="sage" title={`${doneCode} is done`}>Nice. Scan the next one when you&rsquo;re ready.</Notice></div>}
+      <PendingWork />
       {!allowed
         ? <Notice tone="amber">Your account isn&rsquo;t set up for photos. Ask the owner if you need access.</Notice>
         : <PhotoStart />}
@@ -38,6 +41,7 @@ export default async function PhotoPage({ searchParams }: { searchParams: Promis
             {queue.total > queue.items.length && <p className="px-1 text-sm text-charcoal-soft">Showing the first {queue.items.length}.</p>}
           </div>
         )}
+      <InstallHelp className="mt-6" />
     </div>
   );
 }

@@ -18,6 +18,7 @@ export const STATUS_LABEL: Record<string, string> = {
   processing: "Being prepped",
   listed: "Listed",
   reserved: "On hold",
+  damaged: "Damaged",
   sold: "Sold, not shipped",
   shipped: "Shipped",
   returned: "Returned",
@@ -40,6 +41,29 @@ export const STATUS_GROUPS: { key: string; label: string; statuses: string[] }[]
   { key: "missing", label: "Missing", statuses: ["missing"] },
   { key: "gone", label: "Donated or disposed", statuses: ["donated", "disposed", "removed"] },
 ];
+
+/**
+ * Filters that Home and the Orders badge link to (/inventory?status=waiting and so on). They are not chips: each is one exact status,
+ * so the list that opens holds exactly the pieces Home counted.
+ */
+export const EXTRA_STATUS_FILTERS: { key: string; label: string; statuses: string[] }[] = [
+  { key: "waiting", label: "Sold, waiting to ship", statuses: ["sold"] },
+  { key: "hold", label: "On hold", statuses: ["reserved"] },
+  { key: "damaged", label: "Damaged", statuses: ["damaged"] },
+];
+/** Where a piece physically is (/inventory?place=...). Only pieces that are ours and not spoken for. */
+export const PLACE_FILTERS = [
+  { key: "shelf", label: "On a shelf" },
+  { key: "noshelf", label: "No shelf yet" },
+  { key: "station", label: "At a photo or prep station" },
+] as const;
+/** What a piece still needs (/inventory?needs=...). The same rules Home's to-do pile and the daily snapshot use. */
+export const NEEDS_FILTERS = [
+  { key: "photos", label: "Needs photos" },
+  { key: "product", label: "Needs a product match" },
+  { key: "listing", label: "Ready to list" },
+  { key: "backlog", label: "Still needs something" },
+] as const;
 
 /** What a person may set by hand. Selling, shipping and returns have their own screens. */
 export const MANUAL_STATUSES = ["in_stock", "missing", "donated", "disposed"] as const;

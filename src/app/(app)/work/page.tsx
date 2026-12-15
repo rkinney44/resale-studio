@@ -1,26 +1,34 @@
 import Link from "next/link";
 import { requireUser } from "@/lib/auth";
 import { Badge, Button, Card, CardTitle, EmptyState, Field, Input, LinkButton, PageHeader, Row, SectionTitle, Select } from "@/components/ui";
-import { buildQueue, CATEGORIES, CATEGORY_LABEL, fitQueue, openSession, openTodos, sessionHistory, summarize } from "@/server/tasks";
+import { fmtWeekday } from "@/lib/time";
+import { buildQueue, CATEGORIES, CATEGORY_LABEL, fitQueue, openSession, openTodos, openTodosTotal, sessionHistory, summarize, TODO_PAGE } from "@/server/tasks";
 import { ActionForm } from "../_home/action-form";
 import { addTodoAction, startAction, todoAction } from "./actions";
 
 export const metadata = { title: "Work Session" };
 
-export default async function WorkPage() {
+const HISTORY_PAGE = 10, SHOWN = 30;
+const duration = (minutes: number) => (minutes >= 120 ? `${Math.round(minutes / 60)} hours` : `${minutes} minutes`);
+
+export default async function WorkPage({ searchParams }: { searchParams: Promise<{ before?: string; todos?: string }> }) {
   const ctx = await requireUser();
-  const { queue, session, history, todos } = await ctx.db(async (tx) => ({
+  const sp = await searchParams;
+  const allTodos = sp.todos === "all";
+  const { queue, session, history, todos, todosTotal } = await ctx.db(async (tx) => ({
     queue: await buildQueue(tx, { canFin: ctx.canFin }),
     session: await openSession(tx, ctx.userId),
-    history: await sessionHistory(tx, ctx.userId, 10),
-    todos: await openTodos(tx),
+    history: await sessionHistory(tx, ctx.userId, HISTORY_PAGE, sp.before),
+    todos: await openTodos(tx, allTodos ? 500 : TODO_PAGE),
+    todosTotal: await openTodosTotal(tx),
   }));
   const fits = (m: number) => { const q = fitQueue(queue.entries, m); return `${q.length} to-do${q.length === 1 ? "" : "s"}`; };
   const canAdd = ["owner", "partner", "inventory_assistant"].includes(ctx.profile.role);
 
   return (
     <div>
-      <PageHeader title="Work Session" subtitle="Tell me how much time you have. I'll line up what matters most and what fits." back="/" />
+      <PageHeader title="Work Session" subtitle="Tell me how much time you have. I'll line up what matters most and what fits." back="/"
+        action={ctx.isAdmin ? <LinkButton href="/work/minutes" variant="secondary" size="sm">Minutes</LinkButton> : undefined} />
 
       {session && (
         <Card className="mb-4 bg-sage-soft">
@@ -59,18 +67,19 @@ export default async function WorkPage() {
       {queue.entries.length > 0 && (
         <>
           <SectionTitle>Everything waiting</SectionTitle>
+          <p className="mb-2 text-sm text-charcoal-soft">{queue.totalEntries.toLocaleString("en-US")} {queue.totalEntries === 1 ? "to-do" : "to-dos"} in all, about {duration(queue.totalMinutes)} of work. These totals cover the whole pile, not just the rows listed below.</p>
           <div className="mb-3 flex flex-wrap gap-2">
-            {CATEGORIES.filter((c) => queue.counts[c] > 0).map((c) => <Badge key={c}>{CATEGORY_LABEL[c]}: {queue.counts[c].toLocaleString()}</Badge>)}
+            {CATEGORIES.filter((c) => queue.counts[c] > 0).map((c) => <Badge key={c}>{CATEGORY_LABEL[c]}: {queue.counts[c].toLocaleString("en-US")} · {duration(queue.minutesByCategory[c])}</Badge>)}
           </div>
           <div className="space-y-2">
-            {queue.entries.slice(0, 30).map((e) => (
+            {queue.entries.slice(0, SHOWN).map((e) => (
               <Row key={e.key} href={e.href}>
                 <div className="min-w-0 flex-1"><div className="truncate font-medium">{e.title}</div><div className="truncate text-sm text-charcoal-soft">{e.why}</div></div>
                 {e.urgent && <Badge tone="amber">Time-sensitive</Badge>}
                 <span className="shrink-0 text-sm tabular-nums text-taupe-deep">{e.minutes} min</span>
               </Row>
             ))}
-            {queue.entries.length > 30 && <p className="px-1 text-sm text-taupe-deep">And {queue.entries.length - 30} more after these.</p>}
+            {queue.totalEntries > Math.min(SHOWN, queue.entries.length) && <p className="px-1 text-sm text-taupe-deep">Showing the first {Math.min(SHOWN, queue.entries.length)} of {queue.totalEntries.toLocaleString("en-US")}, most important first. The rest come up as these get done.</p>}
           </div>
         </>
       )}
@@ -90,6 +99,7 @@ export default async function WorkPage() {
         )}
         {todos.length === 0 ? <p className="text-charcoal-soft">Nothing on your own list. {canAdd ? "Add anything you don't want to forget." : ""}</p> : (
           <div className="space-y-2">
+            {todosTotal > todos.length && <p className="px-1 text-sm text-taupe-deep">Showing the first {todos.length} of {todosTotal.toLocaleString("en-US")}. <Link href="/work?todos=all#todos" className="underline">Show more</Link></p>}
             {todos.map((t) => (
               <Row key={t.id}>
                 <div className="min-w-0 flex-1">
@@ -109,8 +119,9 @@ export default async function WorkPage() {
         )}
       </div>
 
+      <div id="history" className="scroll-mt-4" />
       <SectionTitle>Past sessions</SectionTitle>
-      {history.sessions.length === 0 ? <p className="text-charcoal-soft">Your finished sessions will be listed here, just as a record.</p> : (
+      {history.sessions.length === 0 && sp.before ? <p className="text-charcoal-soft">No older sessions. <Link href="/work#history" className="underline">Back to the newest</Link></p> : history.sessions.length === 0 ? <p className="text-charcoal-soft">Your finished sessions will be listed here, just as a record.</p> : (
         <>
           <p className="mb-2 text-sm text-charcoal-soft">{history.totals.sessions} {history.totals.sessions === 1 ? "session" : "sessions"} so far · {history.totals.completed} to-dos finished · about {history.totals.minutes >= 120 ? `${Math.round(history.totals.minutes / 60)} hours` : `${history.totals.minutes} minutes`} in all</p>
           <div className="space-y-2">
@@ -119,13 +130,18 @@ export default async function WorkPage() {
               return (
                 <Row key={s.id} href={`/work/${s.id}`}>
                   <div className="min-w-0 flex-1">
-                    <div className="font-medium">{new Date(s.started_at).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "America/Chicago" })}</div>
+                    <div className="font-medium">{fmtWeekday(s.started_at)}</div>
                     <div className="text-sm text-charcoal-soft">{sum.done.length} finished · {sum.minutesWorked} min</div>
                   </div>
                   <span className="text-sm text-taupe-deep">Details</span>
                 </Row>
               );
             })}
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+            {sp.before && <Link href="/work#history" className="underline">Back to the newest</Link>}
+            {history.next && <Link href={`/work?before=${encodeURIComponent(history.next)}#history`} className="inline-flex min-h-11 items-center rounded-full border border-taupe-soft bg-paper px-4 font-medium hover:bg-ivory-deep">Older sessions</Link>}
+            <span className="text-taupe-deep">Showing {history.sessions.length} of {history.totals.sessions.toLocaleString("en-US")}</span>
           </div>
         </>
       )}

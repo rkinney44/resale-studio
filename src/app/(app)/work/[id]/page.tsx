@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { requireUser } from "@/lib/auth";
 import { Card, CardTitle, LinkButton, PageHeader } from "@/components/ui";
+import { fmtWeekday } from "@/lib/time";
 import { getSession, summarize } from "@/server/tasks";
 
 export const metadata = { title: "Session summary" };
@@ -18,7 +19,7 @@ export default async function SessionSummaryPage({ params }: { params: Promise<{
   return (
     <div>
       <PageHeader title={headline} back="/work"
-        subtitle={`${new Date(session.started_at).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", timeZone: "America/Chicago" })} · ${sum.minutesWorked} minutes${session.ended_at ? "" : " so far"}`} />
+        subtitle={`${fmtWeekday(session.started_at)} · ${sum.minutesWorked} minutes${session.ended_at ? "" : " so far"}`} />
 
       <Card className="animate-rise">
         <CardTitle>What got done</CardTitle>

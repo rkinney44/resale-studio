@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   // Every page is private and per-user, so nothing is statically cached.
-  serverExternalPackages: ["postgres", "bwip-js", "pdf-lib"],
+  serverExternalPackages: ["postgres", "bwip-js", "pdf-lib", "heic-decode", "libheif-js", "jpeg-js"],
   experimental: { serverActions: { bodySizeLimit: "25mb" } },
   turbopack: {
     rules: {

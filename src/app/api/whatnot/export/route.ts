@@ -12,6 +12,8 @@ async function respond(form: ExportForm) {
   try {
     const opts = exportOptionsFromForm(form);
     const r = await ctx.db((tx) => buildExport(tx, opts));
+    if (r.needsChoice.length && !form.anyway)
+      return new NextResponse(`${r.needsChoice.length} ${r.needsChoice.length === 1 ? "value needs" : "values need"} your choice before the file is complete (for example ${r.needsChoice[0].label.toLowerCase()} for ${r.needsChoice[0].sku}). Choose them on the Whatnot page, or tick "Download anyway".`, { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     // plain UTF-8 with no byte order mark, the same as Google Sheets' own "download as CSV" of Whatnot's template
     return new NextResponse(r.csv, { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${r.filename}"`, "Cache-Control": "no-store" } });
   } catch (e) {
@@ -28,6 +30,7 @@ function formFrom(get: (k: string) => string | null): ExportForm {
     type: get("type") === "buy_it_now" ? "buy_it_now" : "auction", mode: get("mode") === "grouped" ? "grouped" : "individual",
     startBid: get("startBid") ?? "", price: get("price") ?? "", category: get("category") ?? "", subCategory: get("subCategory") ?? "",
     shippingProfile: get("shippingProfile") ?? "", hazmat: get("hazmat") ?? "", offerable: get("offerable") === "true" || get("offerable") === "on",
+    overrides: get("overrides") ?? "", anyway: get("anyway") === "true",
   };
 }
 export async function POST(req: Request) {

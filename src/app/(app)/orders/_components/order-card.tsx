@@ -1,9 +1,9 @@
 import Link from "next/link";
 import { Badge, Thumb } from "@/components/ui";
 import { activeLines, ORDER_STATUS_LABEL, type Order } from "@/server/orders";
-import { Deadline } from "./client";
+import { DeadlineChip, deadlineOf } from "./deadline";
 
-/** One order on the list: photos, item numbers, shelf/bin in large type, order number, where it sold, deadline and packing notes. */
+/** One order on the list (photos are keyed by the line's sale id): photos, item numbers, shelf/bin in large type, order number, where it sold, deadline and packing notes. */
 export function OrderCard({ order, photos }: { order: Order; photos: Record<string, string | null> }) {
   const open = ["awaiting_fulfillment", "picked", "packed"].includes(order.status);
   const lines = order.lines;
@@ -15,21 +15,22 @@ export function OrderCard({ order, photos }: { order: Order; photos: Record<stri
           <div className="truncate font-medium">{order.external_order_id ? `Order ${order.external_order_id}` : "Order (no number)"}</div>
           <div className="text-sm text-charcoal-soft">{order.channel_name ?? "Sold elsewhere"}{order.buyer ? ` · ${order.buyer}` : ""}</div>
         </div>
-        {open ? <Deadline iso={order.ship_by ? new Date(order.ship_by).toISOString() : null} /> : <Badge tone={order.status === "canceled" || order.status === "refunded" || order.status === "returned" ? "rose" : "sage"}>{ORDER_STATUS_LABEL[order.status]}</Badge>}
+        {open ? <DeadlineChip info={deadlineOf(order.ship_by)} /> : <Badge tone={order.status === "canceled" || order.status === "refunded" || order.status === "returned" ? "rose" : "sage"}>{ORDER_STATUS_LABEL[order.status]}</Badge>}
       </div>
       <ul className="mt-3 space-y-2">
         {lines.map((l) => (
           <li key={l.sale_id} className="flex items-center gap-3">
-            <Thumb src={photos[l.item_id]} alt={l.display_name} className="h-16 w-16 shrink-0" />
+            <Thumb src={photos[l.sale_id]} alt={l.display_name} className="h-16 w-16 shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="truncate">{l.display_name}</div>
-              <div className="text-sm text-charcoal-soft">{l.item_code}{[l.size, l.color].filter(Boolean).length ? ` · ${[l.size, l.color].filter(Boolean).join(" · ")}` : ""}</div>
+              <div className="text-sm text-charcoal-soft">{l.item_code ?? "Any one of these"}{[l.size, l.color].filter(Boolean).length ? ` · ${[l.size, l.color].filter(Boolean).join(" · ")}` : ""}</div>
+              {l.needs_unit && l.line_status === "completed" && <Badge tone="amber">Exact item not chosen yet</Badge>}
               {l.line_status !== "completed" && <Badge tone="rose">{l.line_status.replace(/_/g, " ")}</Badge>}
             </div>
             {open && (
               <div className="shrink-0 text-right">
                 <div className="text-xs uppercase tracking-wide text-taupe-deep">Shelf/bin</div>
-                <div className="font-display text-2xl leading-none">{l.location_code ?? "None"}</div>
+                <div className="font-display text-2xl leading-none">{l.needs_unit ? "Any" : l.location_code ?? "None"}</div>
               </div>
             )}
           </li>

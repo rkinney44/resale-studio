@@ -1,5 +1,5 @@
 "use client";
-import { useRef, useState, useTransition } from "react";
+import { useState, useTransition } from "react";
 import Link from "next/link";
 import { Layers, Plus, Shirt, X } from "lucide-react";
 import { cn } from "@/lib/cn";
@@ -8,8 +8,9 @@ import { Scanner } from "@/components/scanner";
 import type { ProductPick } from "@/server/inventory";
 import { moveItemsAction } from "../inventory/actions";
 import { COMMON_SIZES, CONDITIONS } from "../inventory/shared";
-import { BinPicker, Chips, ErrorNote, PhotoInput, ProductChooser, VariantPicker, uploadPhotosFor, type PickedProduct, type ProductChoice } from "../inventory/ui";
-import { addBatchAction, addSingleAction, scanForAddAction } from "./actions";
+import { BinPicker, Chips, ErrorNote, ProductChooser, type PickedProduct, type ProductChoice } from "../inventory/ui";
+import { addBatchAction, floorScanAction } from "./actions";
+import { FloorFlow } from "./floor-flow";
 
 type Purchase = { id: string; lot_code: string; purchase_date: string | null; supplier_name: string | null };
 type Condition = (typeof CONDITIONS)[number]["value"];
@@ -37,9 +38,13 @@ function PurchaseSelect({ purchases, value, onChange }: { purchases: Purchase[];
   );
 }
 
-export function AddFlow({ initialMode, initialProduct, newUpc, ...shared }: Shared & { initialMode: "single" | "batch"; initialProduct: PickedProduct | null; newUpc: string }) {
+/**
+ * Add Item. "One at a time" is the guided screen (scan, photo, details, label, bin, done) and never leaves this page.
+ * "A batch of the same thing" creates hundreds of identical or similar pieces from one grid, also on this page.
+ */
+export function AddFlow({ initialMode, initialProduct, newUpc, labelsWaiting, canPhoto, ...shared }: Shared & { initialMode: "single" | "batch"; initialProduct: PickedProduct | null; newUpc: string; labelsWaiting: number; canPhoto: boolean }) {
   const [mode, setMode] = useState<"single" | "batch">(initialMode);
-  // the product is shared between the two tabs, so switching doesn't lose it
+  // the product chosen for a batch stays put while she works on the grid
   const [choice, setChoice] = useState<ProductChoice | null>(initialProduct ? { existing: initialProduct } : newUpc ? { draft: { name: "", brand: "", category: "", photoTemplate: "apparel", upc: newUpc } } : null);
   const tab = (m: "single" | "batch", Icon: typeof Shirt, title: string, sub: string) => (
     <button type="button" role="tab" aria-selected={mode === m} onClick={() => setMode(m)}
@@ -50,13 +55,13 @@ export function AddFlow({ initialMode, initialProduct, newUpc, ...shared }: Shar
     </button>
   );
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div role="tablist" aria-label="How many are you adding" className="flex gap-3">
-        {tab("single", Shirt, "One item", "A single piece")}
+        {tab("single", Shirt, "One at a time", "Scan, photo, shelve")}
         {tab("batch", Layers, "A batch of the same thing", "Many sizes or colors")}
       </div>
       {mode === "single"
-        ? <SingleFlow choice={choice} setChoice={setChoice} newUpc={newUpc} {...shared} />
+        ? <FloorFlow mode="add" initialProduct={initialProduct} newUpc={newUpc} recent={shared.recent} brands={shared.brands} categories={shared.categories} labelsWaiting={labelsWaiting} canPhoto={canPhoto} />
         : <BatchFlow choice={choice} setChoice={setChoice} newUpc={newUpc} {...shared} />}
     </div>
   );
@@ -64,24 +69,25 @@ export function AddFlow({ initialMode, initialProduct, newUpc, ...shared }: Shar
 
 type FlowProps = Shared & { choice: ProductChoice | null; setChoice: (c: ProductChoice | null) => void; newUpc: string };
 
-/** Shared "what is it" step: scan the tag, search, or describe a new product. Also understands a bin or purchase label scanned here. */
-function ProductStep({ choice, setChoice, newUpc, recent, brands, categories, onBin, onPurchase }: FlowProps & { onBin?: (b: { id: string; code: string }) => void; onPurchase?: (id: string) => void }) {
+/** "What is it" for a batch: scan the tag, search, or describe a new product. Also understands a purchase label scanned here. */
+function ProductStep({ choice, setChoice, newUpc, recent, brands, categories, onPurchase }: FlowProps & { onPurchase?: (id: string) => void }) {
   const [msg, setMsg] = useState<{ tone: "rose" | "sage" | "amber"; text: string; href?: string; link?: string } | null>(null);
   const [upc, setUpc] = useState(newUpc);
   const [busy, start] = useTransition();
   const scan = (raw: string) => {
     setMsg(null);
     start(async () => {
-      const r = await scanForAddAction(raw);
+      const r = await floorScanAction(raw);
       if (!r.ok) { setMsg({ tone: "rose", text: r.error }); return; }
       const d = r.data;
       if (d.kind === "product") setChoice({ existing: d.product });
       else if (d.kind === "new_barcode") { setUpc(d.upc); setChoice({ draft: { name: "", brand: "", category: "", photoTemplate: "apparel", upc: d.upc } }); setMsg({ tone: "sage", text: "New barcode. Give it a name once and every future scan will know it." }); }
-      else if (d.kind === "bin") { if (onBin) { onBin(d.bin); setMsg({ tone: "sage", text: `Bin ${d.bin.code} is set.` }); } else setMsg({ tone: "amber", text: "That's a bin label. Scan the item's tag here." }); }
+      else if (d.kind === "bin") setMsg({ tone: "amber", text: "That's a bin label. Scan the item's tag here. You choose the bin after the batch is created." });
       else if (d.kind === "purchase") { if (onPurchase) { onPurchase(d.id); setMsg({ tone: "sage", text: `Purchase ${d.code} is set.` }); } }
-      else if (d.kind === "item") setMsg(d.unused
-        ? { tone: "amber", text: `${d.code} is a printed label that isn't on anything yet.`, href: `/recovery?label=${d.code}`, link: "Use it in Get Organized" }
-        : { tone: "amber", text: `${d.code} is already an item${d.label ? `: ${d.label}` : ""}.`, href: `/inventory/${d.code}`, link: "Open it" });
+      else if (d.kind === "label") setMsg(d.state === "ready"
+        ? { tone: "amber", text: `${d.code} is a printed label that isn't on anything yet. Use it under "One at a time".` }
+        : d.state === "in_use" ? { tone: "amber", text: `${d.code} is already an item${d.label ? `: ${d.label}` : ""}.`, href: `/inventory/${d.code}`, link: "Open it" }
+        : { tone: "rose", text: `${d.code} isn't in the system yet.` });
       else setMsg({ tone: "rose", text: d.message });
     });
   };
@@ -104,96 +110,6 @@ function productPayload(choice: ProductChoice | null): { productId: string | nul
   return { productId: choice.existing?.id ?? null, newProduct: choice.draft ?? null };
 }
 
-// ---------------------------------------------------------------- one item
-
-function SingleFlow(props: FlowProps) {
-  const { choice, setChoice, purchases } = props;
-  const [variant, setVariant] = useState({ variantId: null as string | null, size: "", color: "" });
-  const [condition, setCondition] = useState<Condition | null>("new_with_tags");
-  const [files, setFiles] = useState<File[]>([]);
-  const [lotId, setLotId] = useState("");
-  const [bin, setBin] = useState<{ id: string; code: string } | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [saved, setSaved] = useState<{ code: string; locationCode: string | null; name: string; photos: number; photoError: string | null } | null>(null);
-  const [count, setCount] = useState(0);
-  const top = useRef<HTMLDivElement>(null);
-
-  const save = async () => {
-    setErr(null);
-    const p = productPayload(choice);
-    if (typeof p === "string") { setErr(p); return; }
-    setBusy("Saving…");
-    try {
-      const r = await addSingleAction({ ...p, ...variant, condition, lotId: lotId || null, binCode: bin?.code ?? null });
-      if (!r.ok) { setErr(r.error); return; }
-      let photos = 0, photoError: string | null = null;
-      if (files.length) {
-        const up = await uploadPhotosFor(r.data.code, files, (d, t) => setBusy(d < t ? `Saving photo ${d + 1} of ${t}…` : "Finishing…"));
-        photos = up.saved; photoError = up.failed ? up.error : null;
-      }
-      setSaved({ code: r.data.code, locationCode: r.data.locationCode, name: r.data.product.name, photos, photoError });
-      setCount((c) => c + 1);
-      // ready for the next one: same product, condition, purchase and bin. Size, color and photos start fresh.
-      setChoice({ existing: r.data.product });
-      setVariant({ variantId: null, size: "", color: "" });
-      setFiles([]);
-      top.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    } catch {
-      setErr("That didn't go through. Check your connection and try again. Nothing was saved twice.");
-    } finally { setBusy(null); }
-  };
-
-  return (
-    <div className="space-y-6" ref={top}>
-      {saved && (
-        <Card className="animate-pop border-sage bg-sage-soft" role="status" aria-live="polite">
-          <p className="text-sm font-medium text-sage-deep">Saved{saved.locationCode ? ` to ${saved.locationCode}` : ""}. {count > 1 ? `That's ${count} this session.` : ""}</p>
-          <p className="font-display text-5xl leading-tight tracking-tight tabular-nums" data-testid="new-item-code">{saved.code}</p>
-          <p className="text-charcoal-soft">{saved.name}{saved.photos ? ` · ${saved.photos} ${saved.photos === 1 ? "photo" : "photos"}` : ""}</p>
-          {saved.photoError && <p className="mt-2 rounded-xl bg-amber-soft px-3 py-2 text-sm text-[#8a6420]">The item is saved, but a photo didn&apos;t make it: {saved.photoError}</p>}
-          <div className="mt-3 flex flex-wrap gap-2">
-            <LinkButton href={`/labels?items=${saved.code}`}>Print label</LinkButton>
-            <LinkButton href={`/inventory/${saved.code}`} variant="secondary">Open item</LinkButton>
-          </div>
-          <p className="mt-3 text-sm text-charcoal-soft">Ready for the next one below. The product is already filled in.</p>
-        </Card>
-      )}
-
-      <Step n={1} title="What is it?">
-        <ProductStep {...props} onBin={setBin} onPurchase={setLotId} />
-      </Step>
-
-      {choice && (
-        <Step n={2} title="Size and color" hint="if it has them">
-          <VariantPicker variants={choice.existing?.variants ?? []} value={variant} onChange={setVariant} sizes={COMMON_SIZES} />
-        </Step>
-      )}
-
-      <Step n={3} title="Condition">
-        <Chips label="Condition" options={CONDITIONS} value={condition} onChange={setCondition} />
-      </Step>
-
-      <Step n={4} title="Photos" hint="optional, you can add them later">
-        <PhotoInput files={files} onChange={setFiles} />
-      </Step>
-
-      <Step n={5} title="Which purchase?" hint="optional">
-        <PurchaseSelect purchases={purchases} value={lotId} onChange={setLotId} />
-      </Step>
-
-      <Step n={6} title="Where is it going?" hint="optional">
-        <BinPicker value={bin} onChange={setBin} />
-      </Step>
-
-      <div className="space-y-3 pt-2">
-        <ErrorNote>{err}</ErrorNote>
-        <Button type="button" size="lg" className="w-full" onClick={save} disabled={!!busy}>{busy ?? "Save and add another"}</Button>
-      </div>
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------- a batch
 
 const key = (size: string, color: string) => `${size}\u0001${color}`;
@@ -209,7 +125,7 @@ function AddToList({ label, placeholder, onAdd, caps }: { label: string; placeho
   );
 }
 
-type BatchDone = { count: number; firstCode: string; lastCode: string; contiguous: boolean; ids: string[]; labelsHref: string; product: PickedProduct };
+type BatchDone = { count: number; firstCode: string; lastCode: string; contiguous: boolean; ids: string[]; batchCode: string; labelsHref: string; product: PickedProduct };
 
 function BatchFlow(props: FlowProps) {
   const { choice, setChoice, purchases } = props;
@@ -361,13 +277,13 @@ function BatchResult({ done, onAnother }: { done: BatchDone; onAnother: () => vo
         <p className="font-display text-4xl leading-tight" data-testid="batch-count">{done.count.toLocaleString()} {many ? "items" : "item"} added</p>
         <p className="mt-1 text-charcoal-soft">{done.product.name}</p>
         <p className="mt-2 font-medium tabular-nums">{many ? `${done.firstCode} to ${done.lastCode}` : done.firstCode}</p>
-        {!done.contiguous && <p className="mt-1 text-sm text-charcoal-soft">Someone else was adding items at the same time, so these numbers aren&apos;t one unbroken run.{done.count > 150 ? " Check the label sheet before printing: it may include a few of theirs." : ""}</p>}
+        <p className="mt-1 text-sm text-charcoal-soft">Batch {done.batchCode}.{!done.contiguous ? " Someone else was adding items at the same time, so these numbers have gaps. Your labels still print for exactly these items and nobody else's." : ""}</p>
       </Card>
 
       <Card>
         <h2 className="font-display text-xl">Print their labels</h2>
-        <p className="mb-3 text-charcoal-soft">One label per item, each with its own number.</p>
-        <Link href={done.labelsHref} className={buttonClass("primary", "lg", "w-full")}>Print {done.count.toLocaleString()} {many ? "labels" : "label"}</Link>
+        <p className="mb-3 text-charcoal-soft">One label per item, each with its own number. They print by batch, so the run holds exactly these {done.count.toLocaleString()}{done.count > 500 ? `, in ${Math.ceil(done.count / 500)} parts of up to 500` : ""}.</p>
+        <Link href={done.labelsHref} target="_blank" className={buttonClass("primary", "lg", "w-full")}>Print {done.count.toLocaleString()} {many ? "labels" : "label"}</Link>
       </Card>
 
       <Card>

@@ -8,13 +8,14 @@ import { listProducts } from "@/server/inventory";
 export const metadata = { title: "Products" };
 const PAGE = 40;
 
-export default async function ProductsPage({ searchParams }: { searchParams: Promise<{ q?: string; hidden?: string; page?: string }> }) {
+export default async function ProductsPage({ searchParams }: { searchParams: Promise<{ q?: string; hidden?: string; before?: string }> }) {
   const sp = await searchParams;
   const ctx = await requireUser();
   const q = (sp.q ?? "").trim().slice(0, 200);
   const hidden = sp.hidden === "1";
-  const page = Math.max(1, Math.min(Number(sp.page) || 1, 5000));
-  const { products, hasMore } = await ctx.db((tx) => listProducts(tx, { q, archived: hidden, limit: PAGE, offset: (page - 1) * PAGE }));
+  // keyset paging: "before" is the product number of the last one already shown, so adding a product never shifts a page
+  const before = sp.before && /^\d{1,12}$/.test(sp.before) ? Number(sp.before) : null;
+  const { products, nextBefore, total } = await ctx.db((tx) => listProducts(tx, { q, archived: hidden, limit: PAGE, before }));
   const urls = await fileUrls(products.map((p) => p.photo_path));
   const canEdit = can(ctx, "inventory");
   const link = (patch: Record<string, string | undefined>) => {
@@ -35,13 +36,14 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
         </div>
         <button type="submit" className={buttonClass("primary", "md")}>Search</button>
       </form>
-      <div className="mb-4 flex gap-4 text-sm">
-        <Link href={link({ hidden: undefined, page: undefined })} className={hidden ? "text-charcoal-soft underline" : "font-semibold"} aria-current={hidden ? undefined : "true"}>In use</Link>
-        <Link href={link({ hidden: "1", page: undefined })} className={hidden ? "font-semibold" : "text-charcoal-soft underline"} aria-current={hidden ? "true" : undefined}>Hidden</Link>
+      <div className="mb-4 flex flex-wrap items-center gap-4 text-sm">
+        <Link href={link({ hidden: undefined })} className={hidden ? "text-charcoal-soft underline" : "font-semibold"} aria-current={hidden ? undefined : "true"}>In use</Link>
+        <Link href={link({ hidden: "1" })} className={hidden ? "font-semibold" : "text-charcoal-soft underline"} aria-current={hidden ? "true" : undefined}>Hidden</Link>
+        {total > 0 && <span className="ml-auto text-charcoal-soft" role="status">{products.length < total || before ? `Showing ${products.length} of ${total.toLocaleString("en-US")}${q ? " that match" : ""}` : `${total.toLocaleString("en-US")} ${total === 1 ? "product" : "products"}${q ? (total === 1 ? " matches" : " match") : ""}`}</span>}
       </div>
 
       {products.length === 0 ? (
-        q || hidden || page > 1 ? (
+        q || hidden || before ? (
           <EmptyState title={hidden && !q ? "No hidden products" : "No products match that"} body="Try a different word, or look at everything." action={<LinkButton href="/products" variant="secondary">See all products</LinkButton>} />
         ) : (
           <EmptyState title="No products yet" body="A product is created the first time you add an item of it. You can also set one up here before the items arrive."
@@ -67,8 +69,8 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
         </ul>
       )}
       <div className="mt-6 flex justify-center gap-3">
-        {page > 1 && <Link href={link({ page: page > 2 ? String(page - 1) : undefined })} className={buttonClass("ghost", "md")}>Newer</Link>}
-        {hasMore && <Link href={link({ page: String(page + 1) })} className={buttonClass("secondary", "md")}>Show more</Link>}
+        {before && <Link href={link({})} className={buttonClass("ghost", "md")}>Back to newest</Link>}
+        {nextBefore && <Link href={link({ before: String(nextBefore) })} className={buttonClass("secondary", "md")}>Show more</Link>}
       </div>
     </div>
   );

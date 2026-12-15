@@ -10,7 +10,7 @@ import { lookupItemAction, recordSaleAction, type LookedUp } from "../actions";
 
 type Channel = ChannelFees & { id: string; name: string };
 
-export function SaleForm({ channels, initialItem, initialError, today }: { channels: Channel[]; initialItem: LookedUp | null; initialError: string | null; today: string }) {
+export function SaleForm({ channels, initialItem, initialError, today, trackTax = false }: { channels: Channel[]; initialItem: LookedUp | null; initialError: string | null; today: string; trackTax?: boolean }) {
   const [item, setItem] = useState<LookedUp | null>(initialItem);
   const [lookupError, setLookupError] = useState<string | null>(initialError);
   const [looking, startLookup] = useTransition();
@@ -60,6 +60,13 @@ export function SaleForm({ channels, initialItem, initialError, today }: { chann
       {item && !item.blocked && (
         <ActionForm action={recordSaleAction} className="space-y-4">
           <input type="hidden" name="item_id" value={item.id} />
+          {item.onHold && (
+            <div role="alert"><Notice tone="amber" title="This item is on hold">
+              Someone set it aside so it wouldn&apos;t be sold. Release the hold first if you can. If it really did sell, tick the box and the override is written to the change history.
+              <label className="mt-2 flex min-h-11 cursor-pointer items-center gap-3"><input type="checkbox" name="override_hold" required className="h-5 w-5 accent-[#33302d]" /><span className="font-medium">Sell it anyway</span></label>
+              <div className="mt-2"><Field label="Why? (kept in the change history)"><Input name="override_reason" required maxLength={300} placeholder="Buyer changed her mind; sold on Whatnot instead" /></Field></div>
+            </Notice></div>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <Field label="Sold for"><Input name="price" inputMode="decimal" placeholder="0.00" required value={v.price} onChange={(e) => set("price", e.target.value)} /></Field>
             <Field label="Discount given" hint="Coupons, offers"><Input name="discount" inputMode="decimal" placeholder="0.00" value={v.discount} onChange={(e) => set("discount", e.target.value)} /></Field>
@@ -103,6 +110,7 @@ export function SaleForm({ channels, initialItem, initialError, today }: { chann
               </>
             )}
           </div>
+          {trackTax && <Field label="Sales tax collected from the buyer" hint="On top of the price. It isn't income and never counts as sales. Leave blank if you don't know it yet: it's kept as unknown, not as zero."><Input name="sales_tax" inputMode="decimal" placeholder="Unknown" /></Field>}
           <Field label="Date sold"><Input type="date" name="sold_on" defaultValue={today} max={today} /></Field>
 
           <div className="rounded-2xl bg-ivory-deep p-3 text-sm" aria-live="polite">

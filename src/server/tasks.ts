@@ -2,7 +2,15 @@
 // No streaks, goals or rankings anywhere in here on purpose.
 import type { Tx } from "@/lib/db";
 import { UserError } from "@/server/core";
-import { actionLabel, agingSummary, businessTz, getActions, getBuckets, getSetting, localDay, ON_HAND } from "@/server/aging";
+import { actionLabel, agingSummary, businessDay, getActions, getBuckets, getSetting, ON_HAND, setSetting } from "@/server/aging";
+
+/**
+ * To-dos about a marketplace listing (take it down, change its quantity, pause or resume it). They are done on
+ * Listings to Update (/listings/tasks), which records the new count or paused mark; they are never closed generically here.
+ */
+export const LISTING_TASK_KINDS = ["delist", "update_quantity", "pause_listing", "resume_listing"] as const;
+export const LISTINGS_TASKS_HREF = "/listings/tasks";
+const isListingTask = (kind: string) => (LISTING_TASK_KINDS as readonly string[]).includes(kind);
 
 export const CATEGORIES = ["ship_orders", "delist", "photos", "list", "unpack", "costs", "shelve", "missing", "return_deadline", "aged", "live_show", "other"] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -15,6 +23,25 @@ export const CATEGORY_LABEL: Record<Category, string> = {
 /** Default minutes per unit of work. The owner can override any of them in settings key `task_minutes`. */
 export const DEFAULT_MINUTES = { ship_order: 5, delist: 3, photo: 4, list: 6, unpack: 15, cost: 2, shelve: 1, missing: 5, return_deadline: 5, aged: 10, live_show: 10, custom: 5 };
 export type Minutes = typeof DEFAULT_MINUTES;
+export const MINUTE_LABEL: Record<keyof Minutes, string> = {
+  ship_order: "Ship one item of an order", delist: "Take a listing down", photo: "Photograph one item", list: "Write one listing", unpack: "Unpack one purchase",
+  cost: "Fill in one cost", shelve: "Put one item on a shelf", missing: "Look for a missing item", return_deadline: "Decide on a return", aged: "Look over one age range",
+  live_show: "Pick pieces for a show", custom: "One of your own to-dos",
+};
+/** Save the owner's own minutes per kind of work. Blank or missing keys go back to the default. Whole minutes, 1 to 240. */
+export async function saveMinutes(tx: Tx, raw: Record<string, unknown>): Promise<Minutes> {
+  if (!(await tx`select app.is_admin() as ok`)[0].ok) throw new UserError("Only the owner or a partner can change these minutes.");
+  const out: Record<string, number> = {};
+  for (const k of Object.keys(DEFAULT_MINUTES) as (keyof Minutes)[]) {
+    const v = raw[k];
+    if (v === undefined || v === null || String(v).trim() === "") continue;
+    const n = Number(String(v).trim());
+    if (!Number.isInteger(n) || n < 1 || n > 240) throw new UserError(`"${MINUTE_LABEL[k]}" needs a whole number of minutes between 1 and 240.`);
+    if (n !== DEFAULT_MINUTES[k]) out[k] = n;
+  }
+  await setSetting(tx, "task_minutes", out);
+  return getMinutes(tx);
+}
 export async function getMinutes(tx: Tx): Promise<Minutes> {
   const saved = await getSetting<Record<string, unknown>>(tx, "task_minutes", {});
   const out = { ...DEFAULT_MINUTES };
@@ -40,7 +67,17 @@ export type QueueEntry = {
   /** lower sorts first */
   priority: number; units: number; check: Check;
 };
-export type Queue = { entries: QueueEntry[]; counts: Record<Category, number>; totalMinutes: number };
+export type Queue = {
+  /** most important first; at most PER_CATEGORY per kind of work. A display list, not the whole pile. */
+  entries: QueueEntry[];
+  /** how many things are waiting per kind of work: the full count, straight from the database */
+  counts: Record<Category, number>;
+  /** minutes for the WHOLE pile (every order, every item), not just the entries listed above */
+  totalMinutes: number;
+  minutesByCategory: Record<Category, number>;
+  /** how many entries the whole pile would make, and how many of those are in `entries` */
+  totalEntries: number; shownEntries: number;
+};
 
 const BATCH = 5, PER_CATEGORY = 40;
 const chunk = <T,>(a: T[], n: number) => Array.from({ length: Math.ceil(a.length / n) }, (_, i) => a.slice(i * n, i * n + n));
@@ -55,22 +92,27 @@ const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? o
  */
 export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Promise<Queue> {
   const now = a.now ?? new Date();
-  const tz = await businessTz(tx);
-  const today = localDay(now, tz);
+  const { tz, day: today } = await businessDay(tx, now);
   const min = await getMinutes(tx);
   const entries: QueueEntry[] = [];
   const counts = Object.fromEntries(CATEGORIES.map((c) => [c, 0])) as Record<Category, number>;
+  // Minutes and entry totals are for the WHOLE pile, counted in the database. `entries` holds at most PER_CATEGORY per kind for display.
+  const minutesBy = Object.fromEntries(CATEGORIES.map((c) => [c, 0])) as Record<Category, number>;
+  const entriesBy = Object.fromEntries(CATEGORIES.map((c) => [c, 0])) as Record<Category, number>;
   const unlisted = ["in_stock", "processing", "returned"];
 
   // orders
+  const openOrders = tx`o.status in ('awaiting_fulfillment','picked','packed')`;
+  const lineCount = tx`(select count(*)::int from order_lines ol where ol.order_id = o.id and ol.status in ('completed','partially_refunded'))`;
+  const oc = (await tx`select count(*)::int as n, coalesce(sum(least(greatest(${lineCount}, 1), 4)), 0)::int as units from orders o where ${openOrders}`)[0];
+  counts.ship_orders = oc.n; entriesBy.ship_orders = oc.n; minutesBy.ship_orders = oc.units * min.ship_order;
   const orders = await tx`
     select o.id, o.external_order_id, o.buyer, o.ship_by, o.status,
            (o.ship_by is not null and o.ship_by < ${now}) as overdue,
            (o.ship_by is not null and o.ship_by < ((${today}::date + 1)::timestamp at time zone ${tz})) as due_today,
-           (select count(*)::int from order_lines ol where ol.order_id = o.id and ol.status in ('completed','partially_refunded')) as n
-    from orders o where o.status in ('awaiting_fulfillment','picked','packed') order by o.ship_by nulls last, o.ordered_at`;
-  counts.ship_orders = orders.length;
-  for (const o of orders.slice(0, PER_CATEGORY)) {
+           ${lineCount} as n
+    from orders o where ${openOrders} order by o.ship_by nulls last, o.ordered_at, o.id limit ${PER_CATEGORY}`;
+  for (const o of orders) {
     const who = o.buyer ? ` for ${o.buyer}` : o.external_order_id ? ` ${o.external_order_id}` : "";
     entries.push({
       key: `order:${o.id}`, category: "ship_orders", title: `Ship order${who}${o.n > 1 ? ` (${o.n} items)` : ""}`,
@@ -80,46 +122,51 @@ export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Pr
     });
   }
 
-  // the tasks table
-  const tasks = await tx`
+  // the tasks table: totals per kind of work come from one grouped count; rows are read a bounded page per kind
+  const taskCat = tx`case t.kind when 'delist' then 'delist' when 'missing_item' then 'missing' else 'other' end`;
+  const tc = await tx<{ cat: "delist" | "missing" | "other"; n: number }[]>`select ${taskCat} as cat, count(*)::int as n from tasks t where t.status = 'open' group by 1`;
+  const nTasks = (c: string) => tc.find((r) => r.cat === c)?.n ?? 0;
+  const taskRows = async (cat: "delist" | "missing" | "other") => tx`
     select t.id, t.kind, t.title, t.detail, t.urgency, i.item_code
-    from tasks t left join items i on i.id = t.item_id where t.status = 'open'
-    order by case t.urgency when 'urgent' then 0 when 'normal' then 1 else 2 end, t.due_at nulls last, t.created_at`;
-  const missingTaskItems = new Set<string>();
-  let nDelist = 0, nMissingTask = 0, nOther = 0;
-  for (const t of tasks) {
+    from tasks t left join items i on i.id = t.item_id where t.status = 'open' and ${taskCat} = ${cat}
+    order by case t.urgency when 'urgent' then 0 when 'normal' then 1 else 2 end, t.due_at nulls last, t.created_at, t.id limit ${PER_CATEGORY}`;
+  for (const t of [...(await taskRows("delist")), ...(await taskRows("missing")), ...(await taskRows("other"))]) {
     const urgent = t.urgency === "urgent";
     let e: QueueEntry;
     if (t.kind === "delist") {
-      nDelist++;
-      e = { key: `task:${t.id}`, category: "delist", title: t.title, why: "It sold, so it can't stay listed", minutes: min.delist, href: t.item_code ? `/inventory/${t.item_code}` : "/listings", urgent, priority: urgent ? 1 : 12, units: 1, check: { t: "task", id: t.id } };
+      e = { key: `task:${t.id}`, category: "delist", title: t.title, why: "It sold, so it can't stay listed", minutes: min.delist, href: LISTINGS_TASKS_HREF, urgent, priority: urgent ? 1 : 12, units: 1, check: { t: "task", id: t.id } };
     } else if (t.kind === "missing_item") {
-      nMissingTask++; if (t.item_code) missingTaskItems.add(t.item_code);
       e = { key: `task:${t.id}`, category: "missing", title: t.title, why: "Finding it keeps your records right", minutes: min.missing, href: t.item_code ? `/inventory/${t.item_code}` : "/inventory", urgent, priority: urgent ? 5 : 20, units: 1, check: { t: "task", id: t.id } };
     } else {
-      nOther++;
-      const href = t.kind === "markdown_proposal" || t.kind === "update_price" ? "/aging#suggestions" : t.item_code ? `/inventory/${t.item_code}` : "/work#todos";
-      const why = t.kind === "markdown_proposal" ? "Waiting for your yes or no" : t.kind === "update_price" ? "A price to change on the marketplace" : urgent ? "Marked urgent" : "On your list";
+      const href = t.kind === "markdown_proposal" || t.kind === "update_price" ? "/aging#suggestions" : isListingTask(t.kind) ? LISTINGS_TASKS_HREF : t.item_code ? `/inventory/${t.item_code}` : "/work#todos";
+      const why = t.kind === "markdown_proposal" ? "Waiting for your yes or no" : t.kind === "update_price" ? "A price to change on the marketplace"
+        : t.kind === "update_quantity" ? "A count to change on the marketplace" : t.kind === "pause_listing" || t.kind === "resume_listing" ? "A listing to pause or turn back on"
+        : urgent ? "Marked urgent" : "On your list";
       e = { key: `task:${t.id}`, category: "other", title: t.title, why, minutes: min.custom, href, urgent, priority: urgent ? 5 : t.urgency === "low" ? 95 : 55, units: 1, check: { t: "task", id: t.id } };
     }
-    if (entries.filter((x) => x.category === e.category).length < PER_CATEGORY) entries.push(e);
+    entries.push(e);
   }
-  counts.delist = nDelist; counts.other = nOther;
+  counts.delist = nTasks("delist"); entriesBy.delist = counts.delist; minutesBy.delist = counts.delist * min.delist;
+  counts.other = nTasks("other"); entriesBy.other = counts.other; minutesBy.other = counts.other * min.custom;
 
   // missing items that have no to-do of their own
-  const missing = await tx`select id, item_code, display_name from v_items where status = 'missing' order by updated_at limit 200`;
-  const loose = missing.filter((m) => !missingTaskItems.has(m.item_code));
-  counts.missing = nMissingTask + loose.length;
-  for (const m of loose.slice(0, PER_CATEGORY))
+  const looseWhere = tx`i.status = 'missing' and not exists (select 1 from tasks t where t.item_id = i.id and t.kind = 'missing_item' and t.status = 'open')`;
+  const nLoose = (await tx`select count(*)::int as n from items i where ${looseWhere}`)[0].n as number;
+  const loose = await tx`select i.id, i.item_code, coalesce(p.name, i.quick_name, 'Unidentified item') as display_name
+                         from items i left join products p on p.id = i.product_id where ${looseWhere} order by i.updated_at, i.item_seq limit ${PER_CATEGORY}`;
+  counts.missing = nTasks("missing") + nLoose; entriesBy.missing = counts.missing; minutesBy.missing = counts.missing * min.missing;
+  for (const m of loose)
     entries.push({ key: `missing:${m.id}`, category: "missing", title: `Look for ${m.item_code}`, why: `${m.display_name} is marked missing`, minutes: min.missing, href: `/inventory/${m.item_code}`, urgent: false, priority: 20, units: 1, check: { t: "found", ids: [m.id] } });
 
-  // return windows closing (money-free view)
+  // return windows closing (money-free view). Only purchases that still have something here.
+  const returnsWhere = tx`l.return_deadline >= ${today}::date and l.return_deadline <= ${today}::date + 7
+    and exists (select 1 from items i where i.lot_id = l.id and i.status in ${tx(ON_HAND)})`;
+  counts.return_deadline = (await tx`select count(*)::int as n from lot_labels l where ${returnsWhere}`)[0].n;
+  entriesBy.return_deadline = counts.return_deadline; minutesBy.return_deadline = counts.return_deadline * min.return_deadline;
   const returns = await tx`
-    select l.id, l.lot_code, l.supplier_name, (l.return_deadline - ${today}::date)::int as days_left,
-           (select count(*)::int from items i where i.lot_id = l.id and i.status in ${tx(ON_HAND)}) as n
-    from lot_labels l where l.return_deadline >= ${today}::date and l.return_deadline <= ${today}::date + 7 order by l.return_deadline`;
-  for (const r of returns.filter((x) => x.n > 0)) {
-    counts.return_deadline++;
+    select l.id, l.lot_code, l.supplier_name, (l.return_deadline - ${today}::date)::int as days_left
+    from lot_labels l where ${returnsWhere} order by l.return_deadline, l.lot_code limit ${PER_CATEGORY}`;
+  for (const r of returns) {
     const soon = r.days_left <= 2;
     entries.push({
       key: `return:${r.id}`, category: "return_deadline", title: `Decide what goes back${r.supplier_name ? ` to ${r.supplier_name}` : ""} (${r.lot_code})`,
@@ -129,11 +176,13 @@ export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Pr
   }
 
   // purchases not fully unpacked (money-free view)
+  const lotsWhere = tx`status = 'open' and qty_purchased is not null and qty_received < qty_purchased`;
+  counts.unpack = (await tx`select count(*)::int as n from lot_labels where ${lotsWhere}`)[0].n;
+  entriesBy.unpack = counts.unpack; minutesBy.unpack = counts.unpack * min.unpack;
   const lots = await tx`
     select id, lot_code, supplier_name, qty_purchased, qty_received from lot_labels
-    where status = 'open' and qty_purchased is not null and qty_received < qty_purchased order by purchase_date nulls last, lot_code`;
-  counts.unpack = lots.length;
-  for (const l of lots.slice(0, PER_CATEGORY))
+    where ${lotsWhere} order by purchase_date nulls last, lot_code limit ${PER_CATEGORY}`;
+  for (const l of lots)
     entries.push({ key: `lot:${l.id}`, category: "unpack", title: `Unpack ${l.lot_code}${l.supplier_name ? ` from ${l.supplier_name}` : ""}`, why: `${plural(l.qty_purchased - l.qty_received, "item")} still to add`, minutes: min.unpack, href: a.canFin ? `/purchases/${l.id}` : "/add", urgent: false, priority: 30, units: 1, check: { t: "lot", id: l.id } });
 
   // photos: one entry per item, oldest first. Styles that share product photos don't need their own.
@@ -141,18 +190,21 @@ export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Pr
     and not (coalesce(p.shared_photos_ok, false) and exists (select 1 from photos ph where ph.product_id = v.product_id))`;
   counts.photos = (await tx`select count(*)::int as n from v_items v left join products p on p.id = v.product_id where ${needsPhoto}`)[0].n;
   const photos = await tx`select v.id, v.item_code, v.display_name from v_items v left join products p on p.id = v.product_id where ${needsPhoto} order by v.age_days desc, v.item_seq limit ${PER_CATEGORY}`;
+  entriesBy.photos = counts.photos; minutesBy.photos = counts.photos * min.photo;
   for (const p of photos)
     entries.push({ key: `photo:${p.id}`, category: "photos", title: `Photograph ${p.item_code}`, why: `${p.display_name} can't be listed without photos`, minutes: min.photo, href: `/photo/${p.item_code}`, urgent: false, priority: 40, units: 1, check: { t: "photos", ids: [p.id] } });
 
   // ready to list: has photos, not listed yet. Worked in small batches.
   const ready = tx`v.status in ${tx(unlisted)} and (v.photo_count > 0 or (coalesce(p.shared_photos_ok, false) and exists (select 1 from photos ph where ph.product_id = v.product_id)))`;
   counts.list = (await tx`select count(*)::int as n from v_items v left join products p on p.id = v.product_id where ${ready}`)[0].n;
+  entriesBy.list = Math.ceil(counts.list / BATCH); minutesBy.list = counts.list * min.list;
   const listable = await tx`select v.id from v_items v left join products p on p.id = v.product_id where ${ready} order by v.age_days desc, v.item_seq limit ${PER_CATEGORY}`;
   chunk(listable.map((r) => r.id as string), BATCH).forEach((ids, i) =>
     entries.push({ key: `list:${ids[0]}`, category: "list", title: `Write ${plural(ids.length, "listing")}`, why: "Photographed and ready to sell", minutes: min.list * ids.length, href: "/listings", urgent: false, priority: 50 + i * 0.01, units: ids.length, check: { t: "listed", ids } }));
 
   // shelving
   counts.shelve = (await tx`select count(*)::int as n from items where status in ${tx(ON_HAND)} and location_id is null`)[0].n;
+  entriesBy.shelve = Math.ceil(counts.shelve / (BATCH * 2)); minutesBy.shelve = counts.shelve * min.shelve;
   const loc = await tx`select id from items where status in ${tx(ON_HAND)} and location_id is null order by item_seq limit ${PER_CATEGORY}`;
   chunk(loc.map((r) => r.id as string), BATCH * 2).forEach((ids, i) =>
     entries.push({ key: `shelve:${ids[0]}`, category: "shelve", title: `Put ${plural(ids.length, "item")} on a shelf`, why: "So you can find them when they sell", minutes: min.shelve * ids.length, href: "/inventory?noshelf=1", urgent: false, priority: 60 + i * 0.01, units: ids.length, check: { t: "shelved", ids } }));
@@ -160,6 +212,7 @@ export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Pr
   // missing costs: the only financial part of the queue
   if (a.canFin) {
     counts.costs = (await tx`select count(*)::int as n from items i join item_costs c on c.item_id = i.id where i.status in ${tx(ON_HAND)} and c.cost_status = 'unknown'`)[0].n;
+    entriesBy.costs = Math.ceil(counts.costs / (BATCH * 2)); minutesBy.costs = counts.costs * min.cost;
     const cost = await tx`select i.id from items i join item_costs c on c.item_id = i.id where i.status in ${tx(ON_HAND)} and c.cost_status = 'unknown' order by i.item_seq limit ${PER_CATEGORY}`;
     chunk(cost.map((r) => r.id as string), BATCH * 2).forEach((ids, i) =>
       entries.push({ key: `costs:${ids[0]}`, category: "costs", title: `Fill in what you paid for ${plural(ids.length, "item")}`, why: "Profit can't be worked out without it", minutes: min.cost * ids.length, href: "/purchases/costs", urgent: false, priority: 70 + i * 0.01, units: ids.length, check: { t: "costs", ids } }));
@@ -169,7 +222,7 @@ export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Pr
   const aging = await agingSummary(tx, false);
   aging.forEach((b, i) => {
     if (i < 2 || b.count === 0) return;
-    counts.aged += b.count;
+    counts.aged += b.count; entriesBy.aged++; minutesBy.aged += min.aged;
     entries.push({ key: `aged:${b.key}`, category: "aged", title: `Look over ${plural(b.count, "item")} here ${b.label.toLowerCase()}`, why: `Idea: ${actionLabel(b.action).toLowerCase()}`, minutes: min.aged, href: `/aging?bucket=${b.key}`, urgent: false, priority: 90 - i * 0.01, units: b.count, check: { t: "manual" } });
   });
 
@@ -187,11 +240,13 @@ export async function buildQueue(tx: Tx, a: { canFin: boolean; now?: Date }): Pr
         and not exists (select 1 from show_items si where si.show_id = ${show.id} and si.item_id = v.id)`)[0].n;
     counts.live_show = n;
     const key = (liveBuckets[0] ?? buckets.find((b) => b.from === from))?.key ?? String(from);
+    if (n > 0) { entriesBy.live_show = 1; minutesBy.live_show = min.live_show; }
     if (n > 0) entries.push({ key: `show:${show.id}`, category: "live_show", title: `Pick pieces for "${show.title}"`, why: `${plural(n, "older item")} could go in this show`, minutes: min.live_show, href: `/aging?bucket=${key}&show=${show.id}`, urgent: false, priority: 80, units: n, check: { t: "in_show", show: show.id, atLeast: show.queued + 1 } });
   }
 
   entries.sort((x, y) => x.priority - y.priority);
-  return { entries, counts, totalMinutes: entries.reduce((s, e) => s + e.minutes, 0) };
+  const sum = (r: Record<Category, number>) => CATEGORIES.reduce((s, c) => s + r[c], 0);
+  return { entries, counts, totalMinutes: sum(minutesBy), minutesByCategory: minutesBy, totalEntries: sum(entriesBy), shownEntries: entries.length };
 }
 
 /**
@@ -296,6 +351,7 @@ export async function markEntry(tx: Tx, a: { id: string; userId: string; key: st
   if (e.state === "pending") {
     e.state = a.state;
     if (a.state === "skipped") { s.data.entries = [...s.data.entries.filter((x) => x !== e), e]; } // skipped goes to the back; nothing is lost
+    // a listing to-do is finished on Listings to Update (it records the count or the pause); here it only leaves the session
     if (a.state === "done" && e.check.t === "task") await completeTask(tx, e.check.id, a.userId);
     await saveSession(tx, s);
   }
@@ -331,21 +387,37 @@ export function summarize(s: Session, now = new Date()): SessionSummary {
   return { done, skipped, left, minutesWorked: Math.max(0, Math.round((new Date(end).getTime() - new Date(s.started_at).getTime()) / 60000)), minutesOfTasksDone: done.reduce((n, e) => n + e.minutes, 0), backlog };
 }
 
-export async function sessionHistory(tx: Tx, userId: string, limit = 20) {
-  const rows = await tx`select * from work_sessions where user_id = ${userId} and ended_at is not null order by started_at desc limit ${limit}`;
+/**
+ * Finished sessions, newest first, a page at a time. `before` is the cursor returned as `next` by the previous page.
+ * The totals always cover every session, not just the page.
+ */
+export async function sessionHistory(tx: Tx, userId: string, limit = 20, before?: string | null) {
+  const lim = Math.min(Math.max(limit, 1), 100);
+  const m = /^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)\|([0-9a-f-]{36})$/i.exec(before ?? "");
+  const cur = m ? tx`and (started_at, id) < (${m[1]}::timestamptz, ${m[2]}::uuid)` : tx``;
+  // the cursor keeps the database's full microsecond precision, so two sessions started in the same millisecond can't be skipped or repeated
+  const page = await tx`select *, to_char(started_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cur
+                        from work_sessions where user_id = ${userId} and ended_at is not null ${cur} order by started_at desc, id desc limit ${lim + 1}`;
+  const rows = page.slice(0, lim), lastRow = rows[rows.length - 1];
+  const next = page.length > lim && lastRow ? `${lastRow.cur}|${lastRow.id}` : null;
   const totals = (await tx`select count(*)::int as sessions, coalesce(sum(completed),0)::int as completed,
                                   coalesce(sum(extract(epoch from (ended_at - started_at)) / 60),0)::int as minutes
                            from work_sessions where user_id = ${userId} and ended_at is not null`)[0];
-  return { sessions: rows.map(readSession), totals: { sessions: totals.sessions as number, completed: totals.completed as number, minutes: totals.minutes as number } };
+  return { sessions: rows.map(readSession), next, totals: { sessions: totals.sessions as number, completed: totals.completed as number, minutes: totals.minutes as number } };
 }
 
 // ---------- plain to-dos ----------
 
-export async function openTodos(tx: Tx) {
+export const TODO_PAGE = 50;
+/** How many of her own to-dos are open in all. */
+export async function openTodosTotal(tx: Tx): Promise<number> {
+  return (await tx`select count(*)::int as n from tasks where status = 'open' and kind not in ('delist','update_quantity','pause_listing','resume_listing','markdown_proposal','update_price')`)[0].n as number;
+}
+export async function openTodos(tx: Tx, limit = TODO_PAGE) {
   return tx<{ id: string; kind: string; title: string; detail: string | null; urgency: string; item_code: string | null; created_at: Date }[]>`
     select t.id, t.kind, t.title, t.detail, t.urgency, i.item_code, t.created_at from tasks t left join items i on i.id = t.item_id
-    where t.status = 'open' and t.kind not in ('delist','markdown_proposal','update_price')
-    order by case t.urgency when 'urgent' then 0 when 'normal' then 1 else 2 end, t.created_at limit 100`;
+    where t.status = 'open' and t.kind not in ('delist','update_quantity','pause_listing','resume_listing','markdown_proposal','update_price')
+    order by case t.urgency when 'urgent' then 0 when 'normal' then 1 else 2 end, t.created_at, t.id limit ${Math.min(Math.max(limit, 1), 500)}`;
 }
 export async function addTodo(tx: Tx, title: string, urgency: "urgent" | "normal" | "low" = "normal") {
   const clean = title.trim();
@@ -355,15 +427,16 @@ export async function addTodo(tx: Tx, title: string, urgency: "urgent" | "normal
   return r[0].id as string;
 }
 /**
- * Close a to-do. A take-down to-do also marks its listing as ended, since "done" there means she removed it from the marketplace.
- * Price suggestions are not closed here: they need the explicit approve or decline on the Move It Along page.
+ * Close one of her own to-dos. Price suggestions are not closed here (they need the explicit approve or decline on the
+ * Move It Along page), and neither are listing to-dos (LISTING_TASK_KINDS: they are done on Listings to Update).
  */
 export async function completeTask(tx: Tx, taskId: string, userId: string | null, how: "done" | "dismissed" = "done"): Promise<boolean> {
   const t = (await tx`select id, kind, listing_id from tasks where id = ${taskId} and status = 'open'`)[0];
   if (!t) return false;
   if (t.kind === "markdown_proposal" || t.kind === "update_price") return false;
+  // listing to-dos are done on Listings to Update, which records what was changed on the marketplace
+  if (isListingTask(t.kind)) return false;
   const r = await tx`update tasks set status = ${how}, done_by = ${userId}, done_at = now() where id = ${taskId} returning id`;
   if (!r.length) throw new UserError("Your account can't close to-dos. Ask the owner.");
-  if (how === "done" && t.kind === "delist" && t.listing_id) await tx`update listings set status = 'ended' where id = ${t.listing_id} and status = 'delist_needed'`;
   return true;
 }

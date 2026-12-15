@@ -3,8 +3,9 @@
 import { createHash, randomUUID } from "crypto";
 import type { Tx } from "@/lib/db";
 import { allocate } from "@/lib/money";
-import { UserError, allocateLotCosts, setItemCost } from "@/server/core";
+import { UserError, allocateLotCosts, setItemCost, withCorrection, type CorrectionOpts } from "@/server/core";
 import type { ReceiptExtract } from "@/server/ai";
+import { fmtDate } from "@/lib/time";
 
 export type CostBasis = "verified" | "estimated" | "unknown";
 export type AllocationMethod = "equal" | "by_retail" | "manual";
@@ -105,7 +106,8 @@ export async function createPurchase(tx: Tx, a: PurchaseInput, userId?: string |
 }
 
 /** Edit a purchase, then re-spread its cost across its items so item costs always follow the purchase. */
-export async function updatePurchase(tx: Tx, lotId: string, a: PurchaseInput, userId?: string | null): Promise<{ totalCents: number | null; itemsRecosted: number }> {
+export async function updatePurchase(tx: Tx, lotId: string, a: PurchaseInput, userId?: string | null, o: { reason?: string | null } = {}): Promise<{ totalCents: number | null; itemsRecosted: number }> {
+  if (o.reason?.trim()) return withCorrection(tx, { entity: "purchase_lots", entityId: lotId, action: "edit", reason: o.reason, userId }, () => updatePurchase(tx, lotId, a, userId));
   checkCommon(a);
   const amt = resolveAmounts(a);
   const supplierId = await findOrCreateSupplier(tx, a.supplierName);
@@ -120,24 +122,78 @@ export async function updatePurchase(tx: Tx, lotId: string, a: PurchaseInput, us
   return { totalCents: row.total_landed_cents === null ? null : Number(row.total_landed_cents), itemsRecosted: r.items };
 }
 
+/**
+ * Delete a purchase that was entered by mistake. Only when it has no items: move or remove its items first, so no
+ * item is ever left pointing at nothing. Its receipts go back to the "not matched yet" list and any bank line matched
+ * to it is freed. The change history keeps the deleted purchase and the reason.
+ */
+export async function deletePurchase(tx: Tx, lotId: string, o: CorrectionOpts): Promise<{ receiptsReleased: number }> {
+  const lot = (await tx`select id, lot_code from purchase_lots where id = ${lotId} for update`)[0];
+  if (!lot) throw new UserError("Purchase not found.");
+  const n = (await tx`select count(*)::int as n from items where lot_id = ${lotId} and status <> 'removed'`)[0].n as number;
+  if (n > 0) throw new UserError(`This purchase still has ${n} ${n === 1 ? "item" : "items"} in it. Take the items out of it first (or move them to the right purchase), then delete it.`);
+  return withCorrection(tx, { entity: "purchase_lots", entityId: lotId, action: "delete", reason: o.reason, userId: o.userId }, async () => {
+    await tx`update items set lot_id = null where lot_id = ${lotId}`; // only "removed" label rows can be left
+    const docs = await tx`update documents set lot_id = null, extract_status = case when extract_status = 'verified' then 'extracted' else extract_status end, verified_by = null, verified_at = null where lot_id = ${lotId} returning id`;
+    await tx`update bank_transactions set matched_kind = null, matched_id = null, match_split = false, match_reason = null where matched_kind = 'purchase_lot' and matched_id = ${lotId}`;
+    await tx`delete from purchase_lots where id = ${lotId}`;
+    return { receiptsReleased: docs.length };
+  });
+}
+
+/**
+ * Correct one item's cost at any time, including after it sold (the cost on its sale follows). If the item belongs
+ * to a purchase, the rest of that purchase's cost is re-spread over its other items so the purchase still adds up.
+ */
+export async function correctItemCost(tx: Tx, itemId: string, cents: number | null, status: CostBasis, o: CorrectionOpts): Promise<{ lotId: string | null }> {
+  const it = (await tx`select id, lot_id from items where id = ${itemId}`)[0];
+  if (!it) throw new UserError("Item not found.");
+  if (status !== "unknown" && (cents === null || !Number.isSafeInteger(cents) || cents < 0)) throw new UserError("Enter a cost, or mark it unknown.");
+  await withCorrection(tx, { entity: "item_costs", entityId: itemId, action: "cost", reason: o.reason, userId: o.userId }, async () => {
+    await setItemCost(tx, itemId, cents, status, o.userId);
+    if (it.lot_id) await allocateLotCosts(tx, it.lot_id, o.userId);
+  });
+  return { lotId: (it.lot_id as string | null) ?? null };
+}
+
 export type PurchaseRow = {
   id: string; lot_code: string; supplier_name: string | null; purchase_date: string | null;
   total_landed_cents: number | null; cost_basis: CostBasis; qty_purchased: number | null; items_count: number; items_unknown: number;
   return_eligible: boolean; return_deadline: string | null; return_days_left: number | null; receipts: number; status: string;
 };
 
-export async function listPurchases(tx: Tx, o: { q?: string | null; limit?: number } = {}): Promise<PurchaseRow[]> {
+export type PurchaseFilter = { q?: string | null; /** "unknown" = cost unknown, "estimated", "no_receipt", "returnable" */ show?: string | null };
+function purchaseWhere(tx: Tx, o: PurchaseFilter) {
   const q = clean(o.q);
-  const where = q ? tx`where (s.name ilike ${"%" + q + "%"} or l.lot_code ilike ${"%" + q + "%"} or l.notes ilike ${"%" + q + "%"})` : tx``;
-  return tx<PurchaseRow[]>`
+  return tx`where true
+    ${q ? tx`and (s.name ilike ${"%" + q + "%"} or l.lot_code ilike ${"%" + q + "%"} or l.notes ilike ${"%" + q + "%"})` : tx``}
+    ${o.show === "unknown" ? tx`and l.cost_basis = 'unknown'` : o.show === "estimated" ? tx`and l.cost_basis = 'estimated'`
+      : o.show === "no_receipt" ? tx`and not exists (select 1 from documents d where d.lot_id = l.id and d.duplicate_of is null)`
+      : o.show === "returnable" ? tx`and l.return_eligible and l.return_deadline >= (now() at time zone coalesce((select value ->> 'timezone' from settings where key = 'business'), 'America/Chicago'))::date` : tx``}`;
+}
+/** One page of purchases, newest first, with the count of everything that matches. Search and filters run in the database. */
+export async function listPurchasesPage(tx: Tx, o: PurchaseFilter & { page?: number | string | null; pageSize?: number | null } = {}): Promise<{ rows: PurchaseRow[]; total: number; page: number; pageSize: number; pages: number }> {
+  const pageSize = Math.min(Math.max(Math.trunc(Number(o.pageSize ?? 50)) || 50, 1), 200); let page = Math.max(Math.trunc(Number(o.page ?? 1)) || 1, 1);
+  const total = (await tx`select count(*)::int as n from purchase_lots l left join suppliers s on s.id = l.supplier_id ${purchaseWhere(tx, o)}`)[0].n as number;
+  page = Math.min(page, Math.max(1, Math.ceil(total / pageSize)));
+  const rows = await purchaseRows(tx, purchaseWhere(tx, o), pageSize, (page - 1) * pageSize);
+  return { rows, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
+}
+/** Purchases, newest first. Kept for callers that pass a limit; screens use listPurchasesPage. */
+export async function listPurchases(tx: Tx, o: { q?: string | null; limit?: number } = {}): Promise<PurchaseRow[]> {
+  return purchaseRows(tx, purchaseWhere(tx, o), Math.min(o.limit ?? 200, 1000), 0);
+}
+async function purchaseRows(tx: Tx, where: ReturnType<typeof purchaseWhere>, limit: number, offset: number): Promise<PurchaseRow[]> {
+  const rows = await tx<PurchaseRow[]>`
     select l.id, l.lot_code, s.name as supplier_name, l.purchase_date::text as purchase_date, l.total_landed_cents, l.cost_basis, l.qty_purchased,
-      l.return_eligible, l.return_deadline::text as return_deadline, (l.return_deadline - current_date)::int as return_days_left, l.status,
+      l.return_eligible, l.return_deadline::text as return_deadline, (l.return_deadline - (now() at time zone coalesce((select value ->> 'timezone' from settings where key = 'business'), 'America/Chicago'))::date)::int as return_days_left, l.status,
       (select count(*)::int from items i where i.lot_id = l.id and i.status not in ${tx(REAL_ITEM)}) as items_count,
       (select count(*)::int from items i join item_costs c on c.item_id = i.id where i.lot_id = l.id and i.status not in ${tx(REAL_ITEM)} and c.cost_status = 'unknown') as items_unknown,
       (select count(*)::int from documents d where d.lot_id = l.id and d.duplicate_of is null) as receipts
     from purchase_lots l left join suppliers s on s.id = l.supplier_id
     ${where}
-    order by l.purchase_date desc nulls last, l.lot_seq desc limit ${Math.min(o.limit ?? 200, 1000)}`;
+    order by l.purchase_date desc nulls last, l.lot_seq desc limit ${limit} offset ${offset}`;
+  return [...rows];
 }
 
 export type PurchaseItem = {
@@ -151,7 +207,7 @@ export async function getPurchase(tx: Tx, lotId: string) {
     select l.id, l.lot_code, l.supplier_id, s.name as supplier_name, l.purchase_date::text as purchase_date,
            l.merchandise_cents, l.shipping_cents, l.tax_cents, l.discount_cents, l.total_landed_cents, l.qty_purchased, l.qty_received,
            l.payment_method, l.allocation_method, l.cost_basis, l.return_eligible, l.return_deadline::text as return_deadline,
-           (l.return_deadline - current_date)::int as return_days_left, l.status, l.notes
+           (l.return_deadline - (now() at time zone coalesce((select value ->> 'timezone' from settings where key = 'business'), 'America/Chicago'))::date)::int as return_days_left, l.status, l.notes
     from purchase_lots l left join suppliers s on s.id = l.supplier_id where l.id = ${lotId}`)[0];
   if (!lot) return null;
   const items = await tx<PurchaseItem[]>`
@@ -413,7 +469,18 @@ export async function listUnmatchedDocuments(tx: Tx) {
     select d.id, d.kind, d.filename, d.mime, d.storage_path, d.extract_status, d.created_at from documents d
     where d.lot_id is null and d.duplicate_of is null and d.kind in ${tx([...RECEIPT_KINDS])}
       and not exists (select 1 from expenses e where e.document_id = d.id)
-    order by d.created_at desc limit 500`;
+    order by d.created_at desc`;
+}
+/** One page of receipts that aren't attached to a purchase yet, with the full count. */
+export async function listUnmatchedDocumentsPage(tx: Tx, o: { page?: number | string | null; pageSize?: number | null } = {}) {
+  const pageSize = Math.min(Math.max(Math.trunc(Number(o.pageSize ?? 30)) || 30, 1), 200); let page = Math.max(Math.trunc(Number(o.page ?? 1)) || 1, 1);
+  const cond = tx`d.lot_id is null and d.duplicate_of is null and d.kind in ${tx([...RECEIPT_KINDS])} and not exists (select 1 from expenses e where e.document_id = d.id)`;
+  const total = (await tx`select count(*)::int as n from documents d where ${cond}`)[0].n as number;
+  page = Math.min(page, Math.max(1, Math.ceil(total / pageSize)));
+  const rows = await tx<{ id: string; kind: string; filename: string | null; mime: string | null; storage_path: string; extract_status: string; created_at: Date }[]>`
+    select d.id, d.kind, d.filename, d.mime, d.storage_path, d.extract_status, d.created_at from documents d where ${cond}
+    order by d.created_at desc, d.id limit ${pageSize} offset ${(page - 1) * pageSize}`;
+  return { rows: [...rows], total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
 }
 
 export type ProbableDuplicate = { id: string; lot_code: string; supplier_name: string; purchase_date: string; total_landed_cents: number };
@@ -528,16 +595,47 @@ export async function costProgress(tx: Tx): Promise<CostProgress> {
 export type CostGroupBy = "purchase" | "product" | "name";
 export type CostGroup = { key: string; label: string; sub: string | null; count: number; sold: number; itemIds: string[]; sampleCodes: string[]; photo_path: string | null; lotId: string | null };
 
-/** Items with no known cost, grouped so one decision can settle many items at once. Items she set aside are left out. */
+const QUEUE_KEY = (tx: Tx, groupBy: CostGroupBy) => groupBy === "purchase" ? tx`'lot:' || coalesce(i.lot_id::text, 'none')`
+  : groupBy === "product" ? tx`'product:' || coalesce(i.product_id::text, 'none')` : tx`'name:' || lower(coalesce(i.display_name, 'Unidentified item'))`;
+const QUEUE_FROM = (tx: Tx) => tx`
+    from v_items i join item_costs c on c.item_id = i.id
+    left join purchase_lots l on l.id = i.lot_id left join suppliers s on s.id = l.supplier_id
+    where c.cost_status = 'unknown' and i.status not in ${tx(REAL_ITEM)}
+      and not exists (select 1 from cost_review_skips k where k.item_id = i.id)`;
+
+export type CostGroupSummary = Omit<CostGroup, "itemIds">;
+/**
+ * One page of the cost queue. Grouping, counting and sorting all happen in the database, so every item with an
+ * unknown cost is in some group however many there are. total = groups, items = items across all groups.
+ */
+export async function costQueuePage(tx: Tx, groupBy: CostGroupBy = "purchase", o: { page?: number | string | null; pageSize?: number | null } = {}): Promise<{ rows: CostGroupSummary[]; total: number; items: number; page: number; pageSize: number; pages: number }> {
+  const pageSize = Math.min(Math.max(Math.trunc(Number(o.pageSize ?? 25)) || 25, 1), 100); let page = Math.max(Math.trunc(Number(o.page ?? 1)) || 1, 1);
+  const c = (await tx`select count(distinct ${QUEUE_KEY(tx, groupBy)})::int as groups, count(*)::int as items ${QUEUE_FROM(tx)}`)[0];
+  page = Math.min(page, Math.max(1, Math.ceil((c.groups as number) / pageSize)));
+  const rows = await tx`
+    select ${QUEUE_KEY(tx, groupBy)} as key, count(*)::int as n, count(*) filter (where i.status in ('sold','shipped'))::int as sold,
+           (array_agg(i.item_code order by i.item_seq))[1:3] as sample, (array_agg(i.photo_path order by i.item_seq) filter (where i.photo_path is not null))[1] as photo_path,
+           max(i.lot_id::text) as lot_id, max(l.lot_code) as lot_code, max(s.name) as supplier_name, max(l.purchase_date)::text as purchase_date,
+           max(i.product_id::text) as product_id, max(i.brand) as brand, max(i.display_name) as display_name
+    ${QUEUE_FROM(tx)} group by 1
+    order by (count(*) filter (where i.status in ('sold','shipped')) > 0) desc, count(*) desc, 1 limit ${pageSize} offset ${(page - 1) * pageSize}`;
+  const out = rows.map((r): CostGroupSummary => {
+    let label: string, sub: string | null = null;
+    if (groupBy === "purchase") { label = r.lot_id ? `${r.supplier_name ?? "Purchase"} ${r.purchase_date ? `on ${fmtDate(r.purchase_date)}` : ""}`.trim() : "Not linked to a purchase yet"; sub = r.lot_id ? (r.lot_code as string) : null; }
+    else if (groupBy === "product") label = r.product_id ? [r.brand, r.display_name].filter(Boolean).join(" ") : "Not matched to a product yet";
+    else label = String(r.display_name ?? "Unidentified item");
+    return { key: r.key as string, label, sub, count: r.n as number, sold: r.sold as number, sampleCodes: (r.sample as string[]) ?? [], photo_path: (r.photo_path as string | null) ?? null, lotId: groupBy === "purchase" ? ((r.lot_id as string | null) ?? null) : null };
+  });
+  return { rows: out, total: c.groups as number, items: c.items as number, page, pageSize, pages: Math.max(1, Math.ceil((c.groups as number) / pageSize)) };
+}
+
+/** Items with no known cost, grouped so one decision can settle many items at once. Items she set aside are left out. Every group, with its item ids; screens use costQueuePage. */
 export async function costQueue(tx: Tx, groupBy: CostGroupBy = "purchase"): Promise<CostGroup[]> {
   const rows = await tx`
     select i.id, i.item_code, i.status, i.lot_id, l.lot_code, s.name as supplier_name, l.purchase_date::text as purchase_date,
            i.product_id, i.display_name, i.brand, i.photo_path
-    from v_items i join item_costs c on c.item_id = i.id
-    left join purchase_lots l on l.id = i.lot_id left join suppliers s on s.id = l.supplier_id
-    where c.cost_status = 'unknown' and i.status not in ${tx(REAL_ITEM)}
-      and not exists (select 1 from cost_review_skips k where k.item_id = i.id)
-    order by i.item_seq limit 5000`;
+    ${QUEUE_FROM(tx)}
+    order by i.item_seq`;
   const groups = new Map<string, CostGroup>();
   for (const r of rows) {
     let key: string, label: string, sub: string | null = null;
@@ -564,9 +662,9 @@ export async function costQueue(tx: Tx, groupBy: CostGroupBy = "purchase"): Prom
 }
 
 async function groupIds(tx: Tx, groupBy: CostGroupBy, key: string): Promise<string[]> {
-  const g = (await costQueue(tx, groupBy)).find((x) => x.key === key);
-  if (!g) throw new UserError("That group has already been taken care of.");
-  return g.itemIds;
+  const ids = (await tx`select i.id ${QUEUE_FROM(tx)} and ${QUEUE_KEY(tx, groupBy)} = ${key} order by i.item_seq`).map((r) => r.id as string);
+  if (!ids.length) throw new UserError("That group has already been taken care of.");
+  return ids;
 }
 
 /**
@@ -597,10 +695,16 @@ export async function bringBackSkipped(tx: Tx) {
   return (await tx`delete from cost_review_skips`).count;
 }
 
-/** Purchases she could link unknown-cost items to. */
-export async function purchaseOptions(tx: Tx) {
+/** Purchases she could link unknown-cost items to: the newest 300, or the newest 300 that match what she typed. */
+export async function purchaseOptions(tx: Tx, q?: string | null) {
+  const like = clean(q) ? `%${clean(q)}%` : null;
   return tx<{ id: string; lot_code: string; label: string; cost_basis: CostBasis }[]>`
     select l.id, l.lot_code, l.cost_basis,
       concat_ws(' · ', coalesce(s.name, 'No supplier'), l.purchase_date::text, l.lot_code) as label
-    from purchase_lots l left join suppliers s on s.id = l.supplier_id order by l.purchase_date desc nulls last, l.lot_seq desc limit 300`;
+    from purchase_lots l left join suppliers s on s.id = l.supplier_id
+    ${like ? tx`where (s.name ilike ${like} or l.lot_code ilike ${like})` : tx``}
+    order by l.purchase_date desc nulls last, l.lot_seq desc limit 300`;
+}
+export async function purchaseCount(tx: Tx): Promise<number> {
+  return (await tx`select count(*)::int as n from purchase_lots`)[0].n as number;
 }

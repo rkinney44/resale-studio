@@ -5,11 +5,13 @@ import { fileUrls } from "@/lib/storage";
 import { fmtCents } from "@/lib/money";
 import { aiConfigured } from "@/server/ai";
 import { Badge, Card, CardTitle, Money, Notice, PageHeader, Thumb } from "@/components/ui";
-import { getChannelById, listChannels, listingBlockReason } from "@/server/channels";
+import { fmtDate } from "@/lib/time";
+import { getChannelById, listChannels, listingBlockReason, listingSync } from "@/server/channels";
 import {
-  CONDITION_LABEL, crossListCheck, estimateListing, getListing, getPriceSuggestion, LISTING_STATUS_LABEL, listComps, listingPhotos,
-  pendingAiFields, quantityRemaining, type Comp, type MoneyEstimate, type PriceSuggestion,
+  crossListCheck, draftNeighbors, effectiveDetails, estimateListing, getListing, getPriceSuggestion, LISTING_STATUS_LABEL, listComps, listingPhotos,
+  listUpdateTasks, pendingAiFields, draftConfidence, quantityRemaining, type Comp, type MoneyEstimate, type PriceSuggestion,
 } from "@/server/listings";
+import { activeHold, describeHold } from "@/server/orders";
 import { ChoosePlaceLater, ListingEditor } from "./editor";
 import { PricingPanel } from "./pricing-panel";
 
@@ -39,20 +41,19 @@ export default async function ListingPage({ params, searchParams }: { params: Pr
     }
     const places = !l.channel_id && l.status === "draft" && ctx.isAdmin
       ? (await listChannels(tx)).filter((c) => c.account_status !== "historical").map((c) => ({ id: c.id, name: c.name, blocked: listingBlockReason(c) })) : [];
-    return { l, channel, photos, cross, others, qty, est, suggestion, comps, places };
+    const nav = await draftNeighbors(tx, id);
+    const hold = l.item_id && l.item_status === "reserved" ? await activeHold(tx, l.item_id) : null;
+    const todo = ["active", "delist_needed"].includes(l.status) ? (await listUpdateTasks(tx)).filter((t) => t.listing_id === l.id) : [];
+    return { l, channel, photos, cross, others, qty, est, suggestion, comps, places, nav, hold, todo };
   });
   if (!data) notFound();
-  const { l, channel, photos, cross, others, qty, est, suggestion, comps, places } = data;
-  const urls = await fileUrls(photos.slice(0, 8).map((p) => p.storage_path));
+  const { l, channel, photos, cross, others, qty, est, suggestion, comps, places, nav, hold, todo } = data;
+  const sync = channel ? listingSync(channel) : null;
+  const urls = await fileUrls(photos.slice(0, 8).map((p) => p.display_path ?? p.storage_path)); // the viewable copy; the zip download keeps the originals
   const name = l.product_name ?? l.quick_name ?? "Unidentified item";
   const hard = channel && ["draft", "ready"].includes(l.status) ? listingBlockReason(channel) : null;
   const blocked = hard ?? cross.block;
-  const material = l.variant_material || l.product_material;
-  const measurements = l.measurements && Object.keys(l.measurements).length ? Object.entries(l.measurements).map(([k, v]) => `${k.replace(/_/g, " ")} ${String(v)}`).join(", ") : null;
-  const facts: [string, string | null][] = [
-    ["Brand", l.brand], ["Category", [l.category, l.subcategory].filter(Boolean).join(" / ") || null], ["Size", l.size], ["Color", l.color],
-    ["Material", material], ["Condition", l.condition ? CONDITION_LABEL[l.condition] ?? l.condition : null], ["Flaws", l.defects], ["Measurements", measurements],
-  ];
+  const facts: [string, string | null][] = [["Flaws", l.defects], ["Authenticity paperwork", l.authenticity_notes]];
   const ai = (l.ai_fields ?? {}) as Record<string, unknown>;
   const needsOwnPhotos = !!channel?.requires_individual_photos && l.item_id && (l.photo_count ?? 0) === 0;
 
@@ -64,14 +65,23 @@ export default async function ListingPage({ params, searchParams }: { params: Pr
         {pendingAiFields(ai).length > 0 && <Badge tone="amber">AI suggestion, please check</Badge>}
         {l.external_id && <span className="text-sm text-charcoal-soft">Listing {l.external_id}</span>}
         {l.external_url && /^https:\/\//i.test(l.external_url) && <a className="text-sm underline" href={l.external_url} target="_blank" rel="noreferrer noopener">Open on {l.channel_name ?? "the marketplace"}</a>}
+        {sync && <Badge tone={sync.automatic ? "sage" : "neutral"}>{sync.label}</Badge>}
+        {l.paused_at && l.status === "active" && <Badge tone="amber">Paused on {l.channel_name ?? "the marketplace"} since {fmtDate(l.paused_at)}</Badge>}
       </div>
+      {sync && !sync.automatic && ["ready", "active", "delist_needed"].includes(l.status) && <p className="text-xs text-taupe-deep">{sync.detail}</p>}
 
       {note && <Notice tone="amber">{note.slice(0, 300)}</Notice>}
       {l.status === "delist_needed" && <Notice tone="rose" title="Take this down now">This item sold somewhere else. Remove this listing on {l.channel_name ?? "the marketplace"} so it can&apos;t sell twice, then end it below.</Notice>}
       {blocked && <Notice tone="rose" title="This can't be listed there right now">{blocked}</Notice>}
       {!blocked && cross.warn && <Notice tone="amber">{cross.warn}</Notice>}
       {needsOwnPhotos && <Notice tone="amber">{l.channel_name} needs this item&apos;s own photos, and it has none yet.</Notice>}
-      {l.item_id && l.item_status && !["in_stock", "listed"].includes(l.item_status) && ["draft", "ready", "active"].includes(l.status) && <Notice tone="amber">This item is now {l.item_status.replace(/_/g, " ")}.</Notice>}
+      {todo.length > 0 && (
+        <Notice tone={todo.some((t) => t.urgency === "urgent") ? "rose" : "amber"} title={`To do on ${l.channel_name ?? "the marketplace"}`}>
+          {todo.map((t) => t.change_to).join(" ")} <Link href="/listings/tasks" className="underline">Open Listings to update</Link> to mark it done.
+        </Notice>
+      )}
+      {hold && <Notice tone="amber" title="This item is on hold">{describeHold(hold)}. It can&apos;t be sold here while it&apos;s held. <Link href="/orders/hold" className="underline">See holds</Link></Notice>}
+      {!hold && l.item_id && l.item_status && !["in_stock", "listed"].includes(l.item_status) && ["draft", "ready", "active"].includes(l.status) && <Notice tone="amber">This item is now {l.item_status.replace(/_/g, " ")}.</Notice>}
       {qty && qty.remaining < qty.total && <Notice tone="amber" title={`${qty.total - qty.remaining} of ${qty.total} have sold`}>Update the quantity on {l.channel_name ?? "the marketplace"} to {qty.remaining}. This app doesn&apos;t change it for you.</Notice>}
       {others.length > 0 && (
         <Notice tone="blush" title="Also listed or drafted elsewhere">
@@ -87,9 +97,9 @@ export default async function ListingPage({ params, searchParams }: { params: Pr
 
       <Card>
         <div className="flex items-center justify-between gap-2"><CardTitle>From your records</CardTitle><Badge tone="sage">Verified by you</Badge></div>
-        <p className="mt-1 text-sm text-charcoal-soft">These come from your inventory, not from AI. Listings are written only from what&apos;s here.</p>
-        <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
-          {facts.map(([k, v]) => (<div key={k} className={k === "Flaws" || k === "Measurements" ? "col-span-2" : undefined}><dt className="text-taupe-deep">{k}</dt><dd className={v ? "" : "italic text-taupe-deep"}>{v ?? "Not recorded"}</dd></div>))}
+        <p className="mt-1 text-sm text-charcoal-soft">Brand, size, color, condition and the rest come from your inventory, not from AI, and can be adjusted for this one listing under “Details for this listing” below. Flaws always come straight from the item.</p>
+        <dl className="mt-3 grid grid-cols-1 gap-y-2 text-sm">
+          {facts.map(([k, v]) => (<div key={k}><dt className="text-taupe-deep">{k}</dt><dd className={v ? "" : "italic text-taupe-deep"}>{v ?? "Not recorded"}</dd></div>))}
         </dl>
         {l.item_code && <Link href={`/inventory/${l.item_code}`} className="mt-3 inline-block text-sm underline">Fix or add details on the item</Link>}
       </Card>
@@ -98,7 +108,8 @@ export default async function ListingPage({ params, searchParams }: { params: Pr
 
       <ListingEditor id={l.id} status={l.status} canEdit={ctx.isAdmin} aiReady={aiConfigured()} hasPhotos={photos.length > 0} photosShared={photos.some((p) => p.shared)}
         initial={{ title: l.title ?? "", description: l.description ?? "", keywords: l.keywords ?? "", price: dollars(l.price_cents), minPrice: dollars(l.min_price_cents) }}
-        aiPending={pendingAiFields(ai)} aiNotes={Array.isArray(ai._unverified) ? (ai._unverified as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 10) : []}
+        aiPending={pendingAiFields(ai)} aiConfidence={draftConfidence(ai)} aiNotes={Array.isArray(ai._unverified) ? (ai._unverified as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 10) : []}
+        verified={l.verified} details={effectiveDetails(l)} nav={nav}
         blocked={blocked} hasChannel={!!l.channel_id} channelName={l.channel_name} external={{ id: l.external_id ?? "", url: l.external_url ?? "" }} />
 
       <Card>
@@ -125,8 +136,7 @@ export default async function ListingPage({ params, searchParams }: { params: Pr
 
       {ctx.canFin && suggestion && ["draft", "ready", "active"].includes(l.status) && (
         <PricingPanel listingId={l.id} suggestion={suggestion} comps={comps} productId={l.product_id} itemId={l.item_id} canWrite={can(ctx, "finance")}
-          canUse={ctx.isAdmin && ["draft", "ready", "active"].includes(l.status)}
-          current={{ title: l.title ?? "", description: l.description ?? "", keywords: l.keywords ?? "", price: dollars(l.price_cents), minPrice: dollars(l.min_price_cents) }} />
+          canUse={ctx.isAdmin && ["draft", "ready", "active"].includes(l.status)} />
       )}
       {!ctx.canFin && <Notice tone="blush">Price ideas come from sales history, costs and pricing rules, which your account can&apos;t see. You can still set a price by hand.</Notice>}
     </div>

@@ -4,12 +4,17 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "prebuild": "node scripts/gen-migration-manifest.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:local": "scripts/localdb.sh resale_dev"
+    "test:slow": "RUN_SLOW=1 vitest run",
+    "db:local": "scripts/localdb.sh resale_dev",
+    "migrate": "node scripts/migrate.mjs",
+    "migrate:status": "node scripts/migrate.mjs --status",
+    "provision-owner": "node scripts/provision-owner.mjs"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.1",
@@ -22,7 +27,9 @@
     "clsx": "^2.1.1",
     "date-fns": "^4.4.0",
     "fflate": "^0.8.4",
+    "heic-decode": "^2.1.0",
     "jose": "^6.3.1",
+    "jpeg-js": "^0.4.4",
     "lucide-react": "^1.92.0",
     "next": "16.5.1",
     "papaparse": "^5.7.2",

@@ -3,7 +3,7 @@ import { hydrateUploads } from "@/lib/uploads";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { run, type Result } from "@/lib/action";
-import { putFile } from "@/lib/storage";
+import { getFile, putFile } from "@/lib/storage";
 import { UserError } from "@/server/core";
 import { aiConfigured, extractReceipt } from "@/server/ai";
 import * as P from "@/server/purchases";
@@ -49,7 +49,7 @@ export async function updatePurchaseAction(lotId: string, fd: FormData): Promise
   const r = await run(async () => {
     const ctx = await requireFinWrite();
     const input = purchaseInput(fd);
-    return ctx.db((tx) => P.updatePurchase(tx, lotId, input, ctx.userId));
+    return ctx.db((tx) => P.updatePurchase(tx, lotId, input, ctx.userId, { reason: str(fd, "reason") }));
   });
   if (!r.ok) return r;
   revalidatePath("/purchases"); revalidatePath(`/purchases/${lotId}`);
@@ -131,9 +131,11 @@ export async function uploadReceiptAction(lotId: string | null, fd: FormData): P
     if (lotId) { await ctx.db((tx) => P.attachDocumentToPurchase(tx, reg.id, lotId, ctx.userId)); return { message: "Receipt attached to this purchase." }; }
     if (useAi) {
       // The AI reading is only ever a suggestion saved next to the receipt. Nothing becomes a purchase here.
-      const out = await extractReceipt({ data, mime: target.mime });
+      const out = await extractReceipt({ data, mime: target.mime }, { userId: ctx.userId });
       await ctx.db((tx) => P.saveExtraction(tx, reg.id, out));
     }
+    // sent later by the waiting-work queue: nobody is on the page any more, so don't open the review page
+    if (fd.get("queued") === "1") return { message: "Receipt uploaded. It's waiting for you under Receipts." };
     nav.to = `/purchases/receipts/${reg.id}`;
     return {};
   });
@@ -148,8 +150,7 @@ export async function rereadReceiptAction(docId: string): Promise<Result<{ messa
     if (!aiConfigured()) throw new UserError("AI help isn't set up, so there's nothing to read it with. You can type the details in yourself.");
     const doc = await ctx.db((tx) => P.getDocument(tx, docId));
     if (!doc || doc.lot_id || doc.duplicate_of) throw new UserError("This receipt can't be read again.");
-    const { getFile } = await import("@/lib/storage");
-    const out = await extractReceipt({ data: await getFile(doc.storage_path), mime: doc.mime ?? "image/jpeg" });
+    const out = await extractReceipt({ data: await getFile(doc.storage_path), mime: doc.mime ?? "image/jpeg" }, { userId: ctx.userId });
     const status = await ctx.db((tx) => P.saveExtraction(tx, docId, out));
     return { message: status === "extracted" ? "Read again. Check the suggestions below." : "It couldn't be read this time. You can type the details in yourself." };
   });
@@ -227,4 +228,16 @@ export async function bringBackSkippedAction(): Promise<Result<{ message: string
   });
   if (r.ok) revalidatePath("/purchases/costs");
   return r;
+}
+
+/** Delete a purchase entered by mistake. Only possible when no items are in it; the reason is kept in the change history. */
+export async function deletePurchaseAction(lotId: string, fd: FormData): Promise<Result<{ message: string }>> {
+  const r = await run(async () => {
+    const ctx = await requireFinWrite();
+    const out = await ctx.db((tx) => P.deletePurchase(tx, lotId, { reason: str(fd, "reason"), userId: ctx.userId }));
+    return { message: `Purchase deleted.${out.receiptsReleased ? ` ${out.receiptsReleased} ${out.receiptsReleased === 1 ? "receipt is" : "receipts are"} back in the list of receipts to match.` : ""}` };
+  });
+  if (!r.ok) return r;
+  revalidatePath("/purchases"); revalidatePath("/purchases/receipts"); revalidatePath("/money");
+  redirect("/purchases?deleted=1");
 }

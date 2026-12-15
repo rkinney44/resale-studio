@@ -8,8 +8,11 @@ import { env } from "./env";
 // production uses a private Supabase bucket with short-lived signed links; development uses a local folder
 // served through /api/files, which checks sign-in.
 
+// Server-only client with the project's secret key (sb_secret_..., or the legacy service_role key as a fallback: see
+// src/lib/env.ts). The bucket has no access policies, so this key is the only way in.
 function admin() {
-  return createClient(env.supabaseUrl, env.supabaseServiceKey, { auth: { persistSession: false } });
+  if (!env.supabaseUrl || !env.supabaseSecretKey) throw new Error("File storage isn't set up: NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SECRET_KEY is missing.");
+  return createClient(env.supabaseUrl, env.supabaseSecretKey, { auth: { persistSession: false, autoRefreshToken: false } });
 }
 function safe(p: string) {
   const clean = path.posix.normalize(p).replace(/^(\.\.(\/|$))+/, "");
@@ -17,7 +20,8 @@ function safe(p: string) {
   return clean;
 }
 
-export async function putFile(p: string, data: Buffer | Uint8Array, mime: string): Promise<string> {
+/** Save a file. An existing file at the same path is an error unless `upsert` is set (local mode always overwrites). */
+export async function putFile(p: string, data: Buffer | Uint8Array, mime: string, opts?: { upsert?: boolean }): Promise<string> {
   const key = safe(p);
   if (env.storageMode === "local") {
     const full = path.join(env.localStorageDir, key);
@@ -25,7 +29,7 @@ export async function putFile(p: string, data: Buffer | Uint8Array, mime: string
     await fs.writeFile(full, data);
     return key;
   }
-  const { error } = await admin().storage.from(env.storageBucket).upload(key, data, { contentType: mime, upsert: false });
+  const { error } = await admin().storage.from(env.storageBucket).upload(key, data, { contentType: mime, upsert: !!opts?.upsert });
   if (error) throw new Error(`upload failed: ${error.message}`);
   return key;
 }
@@ -61,4 +65,47 @@ export async function fileUrls(paths: (string | null)[], seconds = 3600): Promis
   const { data } = await admin().storage.from(env.storageBucket).createSignedUrls(real, seconds);
   const map = new Map((data ?? []).map((d) => [d.path, d.signedUrl]));
   return paths.map((p) => (p ? map.get(safe(p)) ?? null : null));
+}
+
+export type StoredFile = { path: string; bytes: number | null };
+/**
+ * Every stored file under a prefix ("" for everything), however deep, sorted by path, with its size when known.
+ * Local mode walks the folder. Supabase mode pages through `list(folder, { limit, offset })`, which returns one folder
+ * level at a time (folders come back with a null id and are walked in turn).
+ */
+export async function listFiles(prefix = ""): Promise<StoredFile[]> {
+  const start = prefix.replace(/\/+$/, "");
+  if (start) safe(start);
+  const out: StoredFile[] = [];
+  if (env.storageMode === "local") {
+    const root = path.resolve(env.localStorageDir);
+    const walk = async (rel: string): Promise<void> => {
+      let names: import("fs").Dirent[];
+      try { names = await fs.readdir(path.join(root, rel), { withFileTypes: true }); }
+      catch (e) { if ((e as { code?: string }).code === "ENOENT" || (e as { code?: string }).code === "ENOTDIR") return; throw e; }
+      for (const d of names) {
+        const child = rel ? `${rel}/${d.name}` : d.name;
+        if (d.isDirectory()) await walk(child);
+        else if (d.isFile()) out.push({ path: child, bytes: (await fs.stat(path.join(root, child))).size });
+      }
+    };
+    await walk(start);
+  } else {
+    const bucket = admin().storage.from(env.storageBucket);
+    const PAGE = 1000;
+    const walk = async (folder: string): Promise<void> => {
+      for (let offset = 0; ; offset += PAGE) {
+        const { data, error } = await bucket.list(folder, { limit: PAGE, offset, sortBy: { column: "name", order: "asc" } });
+        if (error) throw new Error(`could not list stored files in "${folder || "/"}": ${error.message}`);
+        for (const o of data ?? []) {
+          const child = folder ? `${folder}/${o.name}` : o.name;
+          if (o.id === null || o.id === undefined) await walk(child); // a folder
+          else out.push({ path: child, bytes: typeof o.metadata?.size === "number" ? o.metadata.size : null });
+        }
+        if (!data || data.length < PAGE) break;
+      }
+    };
+    await walk(start);
+  }
+  return out.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
 }

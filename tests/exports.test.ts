@@ -5,7 +5,7 @@ import os from "os";
 import path from "path";
 import Papa from "papaparse";
 import { unzipSync, strFromU8 } from "fflate";
-import { testDb } from "./helpers";
+import { createDb, testDb, testDbName } from "./helpers";
 
 let t: Awaited<ReturnType<typeof testDb>>;
 let ex: typeof import("@/server/exports");
@@ -18,7 +18,9 @@ const concat = (chunks: Uint8Array[]) => { const out = new Uint8Array(chunks.red
 const rowsOf = (text: string) => Papa.parse<Record<string, string>>(text.replace(/^﻿/, ""), { header: true, skipEmptyLines: true }).data;
 async function exportAs(user: string) {
   const chunks: Uint8Array[] = [];
-  const manifest = await t.asUser(user, (tx) => ex.completeExport(tx, (c) => chunks.push(c), { userId: user }));
+  // as the route does it: the owner's download is read with the privileged connection so it is complete; everyone else's under their own sign-in
+  const manifest = user === owner ? await t.asService((tx) => ex.completeExport(tx, (c) => chunks.push(c), { userId: user, everything: true }))
+    : await t.asUser(user, (tx) => ex.completeExport(tx, (c) => chunks.push(c), { userId: user }));
   const files = unzipSync(concat(chunks));
   return { manifest, files, text: (name: string) => strFromU8(files[name]) };
 }
@@ -80,7 +82,7 @@ describe("everyday exports", () => {
 describe("complete business data export", () => {
   it("contains every table with the right row counts, a manifest and a restore script", async () => {
     const { manifest, files, text } = await exportAs(owner);
-    const tables = (await t.asService((tx) => tx`select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1`)).map((r) => r.table_name as string);
+    const tables = (await t.asService((tx) => tx`select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' and table_name <> 'schema_migrations' order by 1`)).map((r) => r.table_name as string); // the migration runner's own record belongs to each database and is left out on purpose
     expect(tables.length).toBeGreaterThan(30);
     expect(manifest.tables.map((x) => x.name).sort()).toEqual(tables);
     expect(manifest.skipped).toEqual([]); expect(manifest.complete).toBe(true);
@@ -121,8 +123,7 @@ describe("complete business data export", () => {
     const { manifest, files } = await exportAs(owner);
     const dir = mkdtempSync(path.join(os.tmpdir(), "rs-restore-"));
     for (const [name, data] of Object.entries(files)) writeFileSync(path.join(dir, name), data);
-    const root = path.resolve(__dirname, "..");
-    const url = execFileSync(path.join(root, "scripts/localdb.sh"), ["rs_test_exports_restore"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n").pop()!;
+    const url = createDb(testDbName("exports_restore"));
     const psql = (args: string[]) => execFileSync("psql", [url, "-v", "ON_ERROR_STOP=1", "-q", "-At", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     psql(["-f", "restore.sql"]);
     for (const tb of manifest.tables) expect(Number(psql(["-c", `select count(*) from public."${tb.name}"`]).trim()), tb.name).toBe(tb.rows);
@@ -141,7 +142,7 @@ describe("complete business data export", () => {
 describe("download streaming", () => {
   it("streams the complete export through the route's stream helper into a valid zip, with slow readers", async () => {
     const lib = await import("@/app/api/data/_lib");
-    const res = lib.zipResponse("resale-studio-data", lib.pushStream((push, drain) => t.asUser(owner, (tx) => ex.completeExport(tx, push, { userId: owner, drain }))));
+    const res = lib.zipResponse("resale-studio-data", lib.pushStream((push, drain) => t.asService((tx) => ex.completeExport(tx, push, { userId: owner, drain, everything: true }))));
     expect(res.headers.get("Content-Type")).toBe("application/zip");
     expect(res.headers.get("Cache-Control")).toContain("no-store");
     expect(res.headers.get("Content-Disposition")).toMatch(/^attachment; filename="resale-studio-data-\d{4}-\d{2}-\d{2}\.zip"$/);

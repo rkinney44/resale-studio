@@ -47,7 +47,9 @@ export default async function NewListingPage({ searchParams }: { searchParams: P
           <Thumb src={await fileUrl(item.photo_path)} alt={item.display_name} className="h-20 w-20 shrink-0" />
           <div className="min-w-0"><div className="font-medium">{item.display_name}</div><div className="text-sm text-charcoal-soft">{item.item_code}{[item.brand, item.size, item.color].filter(Boolean).length ? ` · ${[item.brand, item.size, item.color].filter(Boolean).join(" · ")}` : ""}</div></div>
         </Card>
-        {!["in_stock", "listed"].includes(item.status) && <div className="mt-3"><Notice tone="rose">This item is {String(item.status).replace(/_/g, " ")}, so it can&apos;t be listed right now.</Notice></div>}
+        {item.status === "reserved"
+          ? <div className="mt-3"><Notice tone="amber" title="This item is on hold">It can&apos;t be listed while it&apos;s held. <Link href="/orders/hold" className="underline">Release the hold</Link> first.</Notice></div>
+          : !["in_stock", "listed"].includes(item.status) && <div className="mt-3"><Notice tone="rose">This item is {String(item.status).replace(/_/g, " ")}, so it can&apos;t be listed right now.</Notice></div>}
         {usable.length === 0 && <div className="mt-3"><Notice tone="amber" title="No place to sell is turned on yet">Open <Link href="/channels" className="underline">Where I Sell</Link>, set the account status for a place and turn it on. You can still write a draft below without choosing a place.</Notice></div>}
         <SectionTitle>Choose a place</SectionTitle>
         <ChoosePlace target={{ itemId: item.id }} places={places} />

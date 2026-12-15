@@ -24,12 +24,17 @@ export async function createDraftAction(a: { itemId?: string; productId?: string
   return r;
 }
 
-export type DraftForm = { title: string; description: string; keywords: string; price: string; minPrice: string; priceBasis?: "comps" | "owner_rule" | "manual" };
+export type DraftForm = {
+  title: string; description: string; keywords: string; price: string; minPrice: string; priceBasis?: "comps" | "owner_rule" | "manual";
+  /** details that read differently on this listing than on the item; sent only when she changed one */
+  details?: Partial<Record<listings.DetailField, string>>;
+};
 export async function saveDraftAction(id: string, f: DraftForm) {
   const ctx = await requireUser();
   const r = await run(() => ctx.db((tx) => listings.saveDraft(tx, id, {
     title: f.title, description: f.description, keywords: f.keywords,
     priceCents: money(f.price, "The asking price"), minPriceCents: money(f.minPrice, "The lowest price you'd take"), priceBasis: f.priceBasis,
+    details: f.details,
   })));
   fresh(id);
   return r;
@@ -71,7 +76,7 @@ export async function aiDraftAction(id: string) {
     if (l.status !== "draft") throw new UserError("AI writing is for drafts.");
     const facts = listings.listingFacts(l);
     if (!facts.name && !facts.brand) throw new UserError("There aren't enough confirmed facts yet. Add the brand or name to the item first, so the AI has something true to work from.");
-    const ai = await draftListing(facts, l.channel_name); // outside any database transaction
+    const ai = await draftListing(facts, l.channel_name, { userId: ctx.userId }); // outside any database transaction; counted against her AI limit
     if (!ai.ok) throw new UserError(ai.reason === "not_configured" ? "AI help isn't set up yet. You can still write this yourself." : `The AI didn't answer this time (${ai.message}). Nothing was changed; you can try again or write it yourself.`);
     await ctx.db((tx) => listings.applyAiDraft(tx, id, ai.data, ai.model));
   });
@@ -115,12 +120,16 @@ export async function deleteCompAction(listingId: string, compId: string) {
 }
 
 export type RuleForm = { name: string; brand: string; category: string; multiple: string; percentOfRetail: string; minMargin: string; floor: string };
-export async function savePriceRuleAction(f: RuleForm) {
+/** Add a rule, or with an id, change that rule in place. */
+export async function savePriceRuleAction(f: RuleForm, id?: string) {
   const ctx = await requireUser();
   const r = await run(() => ctx.db(async (tx) => {
     if (!can(ctx, "finance")) throw new UserError("Pricing rules need an owner or partner with money access.");
+    if (id && !/^[0-9a-f-]{36}$/i.test(id)) throw new UserError("That rule wasn't found.");
+    const active = id ? (await listings.listPriceRules(tx)).find((x) => x.id === id)?.active : true;
+    if (id && active === undefined) throw new UserError("That rule wasn't found. It may have been removed.");
     return listings.savePriceRule(tx, {
-      name: f.name, brand: f.brand, category: f.category, multipleOfCostBp: listings.parseMultipleBp(f.multiple),
+      id, active, name: f.name, brand: f.brand, category: f.category, multipleOfCostBp: listings.parseMultipleBp(f.multiple),
       percentOfRetailBp: parsePercentBp(f.percentOfRetail, "The percent of retail"), minMarginBp: parsePercentBp(f.minMargin, "The margin"), floorCents: money(f.floor, "The lowest price"),
     });
   }));

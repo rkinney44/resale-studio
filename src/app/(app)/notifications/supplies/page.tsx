@@ -1,7 +1,7 @@
 import { requireUser } from "@/lib/auth";
 import { Badge, Button, Card, CardTitle, EmptyState, Field, Input, PageHeader } from "@/components/ui";
 import { ConfirmButton } from "@/components/form";
-import { listSupplies } from "@/server/notify";
+import { listSupplies, suppliesTotal } from "@/server/notify";
 import { ActionForm } from "../../_home/action-form";
 import { supplyAction } from "../actions";
 
@@ -9,7 +9,7 @@ export const metadata = { title: "Shipping supplies" };
 
 export default async function SuppliesPage() {
   const ctx = await requireUser();
-  const supplies = await ctx.db((tx) => listSupplies(tx));
+  const { supplies, total } = await ctx.db(async (tx) => ({ supplies: await listSupplies(tx), total: await suppliesTotal(tx) }));
   const canEdit = ["owner", "partner", "inventory_assistant"].includes(ctx.profile.role);
   return (
     <div>
@@ -18,6 +18,7 @@ export default async function SuppliesPage() {
         <EmptyState title="No supplies yet" body={canEdit ? "Add the first one below. A rough count is plenty." : "The owner hasn't added any supplies yet."} />
       ) : (
         <ul className="space-y-2">
+          {total > supplies.length && <li className="px-1 text-sm text-taupe-deep">Showing the first {supplies.length} of {total.toLocaleString("en-US")}, A to Z.</li>}
           {supplies.map((s) => (
             <li key={s.id}>
               <Card className="p-4">

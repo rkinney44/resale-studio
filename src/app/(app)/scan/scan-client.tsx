@@ -5,7 +5,8 @@ import { useRouter } from "next/navigation";
 import { MapPin, PackageCheck } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { Badge, Button, Card, LinkButton, Thumb } from "@/components/ui";
-import { Scanner } from "@/components/scanner";
+import { Scanner, scanFeedback } from "@/components/scanner";
+import { enqueueAction } from "@/lib/offline";
 import { moveItemsAction, scanAction } from "../inventory/actions";
 import { statusLabel, statusTone } from "../inventory/shared";
 
@@ -33,8 +34,19 @@ export function ScanClient({ canMove, canFin, initialMode }: { canMove: boolean;
   const switchMode = (m: "lookup" | "shelve") => { modeRef.current = m; setMode(m); setNote(null); };
 
   const place = async (items: Pending[], target: { code: string }) => {
-    const r = await moveItemsAction(items.map((i) => i.id), target.code);
-    if (!r.ok) { setNote({ tone: "rose", text: r.error }); return false; }
+    let r: Awaited<ReturnType<typeof moveItemsAction>>;
+    try { r = await moveItemsAction(items.map((i) => i.id), target.code); }
+    catch {
+      // no connection: each move waits on this device and finishes by itself (safe to repeat: one key per move)
+      try {
+        for (const i of items) await enqueueAction("assign_bin", { itemCode: i.code, binCode: target.code }, `${i.code} to ${target.code}`);
+      } catch { setNote({ tone: "rose", text: "That didn't go through and couldn't be saved on this device. Check your connection and scan it again." }); return false; }
+      setCount((c) => c + items.length);
+      setLog((l) => [...items.map((i) => ({ key: ++seq.current, code: i.code, name: i.name, bin: `${target.code} (waiting to send)` })).reverse(), ...l].slice(0, 8));
+      setNote({ tone: "amber", text: `No connection right now. ${items.length === 1 ? `${items[0].code} going in ${target.code} is` : `${items.length} items going in ${target.code} are`} saved on this device and will finish by itself.` });
+      return true;
+    }
+    if (!r.ok) { scanFeedback("error"); setNote({ tone: "rose", text: r.error }); return false; }
     setCount((c) => c + items.length);
     setLog((l) => [...items.map((i) => ({ key: ++seq.current, code: i.code, name: i.name, bin: r.data.locationCode })).reverse(), ...l].slice(0, 8));
     setNote({ tone: "sage", text: items.length === 1 ? `${items[0].code} is in ${r.data.locationCode}.` : `${items.length} items are in ${r.data.locationCode}.` });
@@ -215,6 +227,7 @@ function Result({ hit, canMove, canFin, onShelveItem, onFillBin }: { hit: Hit; c
         <div className="font-display text-3xl">{hit.code}</div>
         <div className="mt-4 flex flex-wrap gap-2">
           <LinkButton href={`/inventory?q=${hit.code}`} className="flex-1">See its items</LinkButton>
+          {hit.id && <LinkButton href={`/labels/purchases?lot=${hit.id}`} variant="secondary">Print box labels</LinkButton>}
           {canFin && hit.href && <LinkButton href={hit.href} variant="secondary">Open purchase</LinkButton>}
         </div>
       </Card>

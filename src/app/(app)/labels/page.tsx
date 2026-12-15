@@ -1,9 +1,9 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { ChevronRight, Layers, MapPin, Radio, RotateCcw, Shirt, Tag, Ticket } from "lucide-react";
+import { ChevronRight, Layers, MapPin, Package, Radio, RotateCcw, Shirt, Tag, Ticket } from "lucide-react";
 import { requireUser } from "@/lib/auth";
 import { Card, CardTitle, Notice, PageHeader, SectionTitle } from "@/components/ui";
-import { ITEM_FORMATS, getLabelSettings, reservedUnused } from "@/server/labels";
+import { ITEM_FORMATS, ITEM_PARAM_KEYS, getLabelSettings, labelsLeft, recentLabelGroups } from "@/server/labels";
 import { PrintPanel } from "./print-panel";
 import { DefaultLabelForm } from "./default-form";
 import { formatOptions } from "./formats";
@@ -17,20 +17,22 @@ export default async function LabelsPage({ searchParams }: { searchParams: Promi
   const sp = await searchParams;
   // other screens link here with the items or show already chosen
   if (one(sp.show)) redirect(`/labels/show?show=${encodeURIComponent(one(sp.show))}`);
-  if (one(sp.items) || one(sp.from) || one(sp.to) || one(sp.lot)) {
+  // old links (?items=, ?from=&to=, ?lot=) and new ones (?batch=, ?unprinted=1, shelves) all land on the same chooser
+  if (ITEM_PARAM_KEYS.some((k) => k !== "since" && k !== "unused" && one(sp[k]))) {
     const q = new URLSearchParams();
-    for (const k of ["items", "from", "to", "lot"]) if (one(sp[k])) q.set(k, one(sp[k]));
+    for (const k of ITEM_PARAM_KEYS) if (one(sp[k])) q.set(k, one(sp[k]));
     redirect(`/labels/items?${q}`);
   }
   const ctx = await requireUser();
-  const { settings, unused } = await ctx.db(async (tx) => ({ settings: await getLabelSettings(tx), unused: await reservedUnused(tx) }));
+  const { settings, left, groups } = await ctx.db(async (tx) => ({ settings: await getLabelSettings(tx), left: await labelsLeft(tx), groups: await recentLabelGroups(tx) }));
 
   const choices = [
-    { href: "/labels/items", icon: Tag, title: "Labels for new items", blurb: "Print a label for each item you just added" },
-    { href: "/labels/blank", icon: Layers, title: "A roll of blank numbered labels", blurb: unused.count ? `${unused.count.toLocaleString()} numbered labels are waiting to be used` : "Print numbers ahead of time, stick them on as you go" },
+    { href: groups.unprinted ? "/labels/items?unprinted=1" : "/labels/items", icon: Tag, title: "Labels for new items", blurb: groups.unprinted ? `${groups.unprinted.toLocaleString()} ${groups.unprinted === 1 ? "item has" : "items have"} no printed label yet` : "Every item on hand has a printed label" },
+    { href: "/labels/blank", icon: Layers, title: "A roll of blank numbered labels", blurb: left.left ? `${left.left.toLocaleString()} ${left.left === 1 ? "label" : "labels"} left on your roll${left.next ? `, next is ${left.next}` : ""}` : "Print numbers ahead of time, stick them on as you go" },
     { href: "/labels/bins", icon: MapPin, title: "Shelf and bin labels", blurb: "Big labels for your shelves, bins and racks" },
+    { href: "/labels/purchases", icon: Package, title: "Purchase labels", blurb: "For the boxes and bags a purchase came in" },
     { href: "/labels/hangtags", icon: Shirt, title: "Hangtags", blurb: "Tags to tie onto clothing" },
-    { href: "/labels/reprint", icon: RotateCcw, title: "Reprint a label", blurb: "Scan or type one that got damaged" },
+    { href: "/labels/reprint", icon: RotateCcw, title: "Reprint a label", blurb: "Scan or type one that got damaged or lost" },
     { href: "/labels/show", icon: Radio, title: "Show labels", blurb: "Big numbers for a live show" },
   ];
   return (
@@ -49,9 +51,10 @@ export default async function LabelsPage({ searchParams }: { searchParams: Promi
       <SectionTitle>How printing works</SectionTitle>
       <Card className="space-y-3">
         <ol className="list-decimal space-y-1.5 pl-5 text-charcoal">
-          <li>Pick what to print. The labels open as a PDF.</li>
-          <li>Print the PDF from your device&rsquo;s own print screen. On iPhone or iPad: Share, then Print (AirPrint).</li>
+          <li>Pick what to print and tap &ldquo;Get them ready&rdquo;. The labels open as a PDF (large runs come in parts of 500).</li>
+          <li>Print the PDF from your device&rsquo;s own print screen. On iPhone or iPad: Share, then Print. That needs a wireless printer that supports AirPrint.</li>
           <li>Choose the paper size that matches your labels, at 100% size.</li>
+          <li>Tap &ldquo;They printed fine&rdquo;. Only then are they marked as printed.</li>
         </ol>
         <Notice tone="amber" title="Good to know">
           This app does not send labels straight to a Brother or Rollo printer. Printing the PDF, or loading the CSV into the printer&rsquo;s own label software, is the supported way.

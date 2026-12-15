@@ -2,13 +2,13 @@
 // (settings access, "on hand" definition, business-day helpers). No Next.js imports.
 import type { Tx } from "@/lib/db";
 import { bp, fmtCents } from "@/lib/money";
+import { tz as appTz } from "@/lib/time";
 import { estimateFees, UserError, type ChannelFees } from "@/server/core";
 
 /** Statuses that mean "physically here and still ours". Same list reports.inventorySnapshot uses. */
 export const ON_HAND = ["in_stock", "processing", "listed", "reserved", "returned"];
 /** On hand and not spoken for: safe to mark down, bundle, donate and so on. */
 export const FREE = ["in_stock", "processing", "listed", "returned"];
-export const DEFAULT_TZ = "America/Chicago";
 
 export async function getSetting<T>(tx: Tx, key: string, fallback: T): Promise<T> {
   const r = await tx`select value from settings where key = ${key}`;
@@ -19,14 +19,31 @@ export async function setSetting(tx: Tx, key: string, value: unknown): Promise<v
                      on conflict (key) do update set value = excluded.value, updated_at = now() returning key`;
   if (!r.length) throw new UserError("Only the owner can change this setting.");
 }
+/**
+ * The owner's time zone, straight from the database (app.tz(), which reads settings.business.timezone).
+ * This is the one zone every day boundary in the ops files uses. A name this server can't use falls back to the app-wide zone.
+ */
 export async function businessTz(tx: Tx): Promise<string> {
-  const b = await getSetting<{ timezone?: string }>(tx, "business", {});
-  return typeof b.timezone === "string" && b.timezone ? b.timezone : DEFAULT_TZ;
+  const z = (await tx`select app.tz() as tz`)[0]?.tz as string | null;
+  try { if (z) { new Intl.DateTimeFormat("en-US", { timeZone: z }); return z; } } catch { /* not a zone this server knows */ }
+  return appTz();
 }
 /** The calendar day (YYYY-MM-DD) it is for the business at this instant. */
-export function localDay(now: Date, tz = DEFAULT_TZ): string {
+export function localDay(now: Date, tz: string = appTz()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 }
+/** Add whole days to a YYYY-MM-DD day. Plain calendar arithmetic: no clock and no time zone involved. */
+export function addDays(day: string, n: number): string {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+/** The zone and the business day for an instant, read once per request. */
+export async function businessDay(tx: Tx, now: Date = new Date()): Promise<{ tz: string; day: string }> {
+  const tz = await businessTz(tx);
+  return { tz, day: localDay(now, tz) };
+}
+
 /** The Monday (YYYY-MM-DD) of the week containing this business day. Used as a "once per week" key. */
 export function weekKey(day: string): string {
   const d = new Date(`${day}T00:00:00Z`);
@@ -123,37 +140,79 @@ export async function agingSummary(tx: Tx, canFin: boolean): Promise<BucketSumma
 }
 
 export type AgedItem = {
-  id: string; item_code: string; display_name: string; brand: string | null; category: string | null; size: string | null; color: string | null;
+  id: string; item_code: string; item_seq: number; display_name: string; brand: string | null; category: string | null; size: string | null; color: string | null;
   status: string; age_days: number; location_code: string | null; photo_path: string | null;
   price_cents: number | null; has_active_listing: boolean;
   cost_cents?: number | null; cost_status?: string; return_ok?: boolean;
 };
-export type ItemFilter = { bucket?: Bucket | null; category?: string | null; brand?: string | null; ids?: string[] | null; limit?: number };
+/** `after` is the keyset cursor "ageDays.itemSeq" of the last row already shown (see agedItemsPage). */
+export type ItemFilter = { bucket?: Bucket | null; category?: string | null; brand?: string | null; ids?: string[] | null; limit?: number; after?: string | null };
+export const AGED_PAGE = 50;
 
-/** On-hand items matching a filter, oldest first. Cost and return eligibility are only read for people cleared for financials. */
-export async function agedItems(tx: Tx, f: ItemFilter, canFin: boolean): Promise<AgedItem[]> {
-  if (f.ids && !f.ids.length) return [];
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function agedWhere(tx: Tx, f: ItemFilter): any {
   const age = f.bucket ? (f.bucket.to === null ? tx`and v.age_days >= ${f.bucket.from}` : tx`and v.age_days between ${f.bucket.from} and ${f.bucket.to}`) : tx``;
   const cat = f.category ? tx`and lower(v.category) = lower(${f.category})` : tx``;
   const brand = f.brand ? tx`and lower(v.brand) = lower(${f.brand})` : tx``;
   const ids = f.ids ? tx`and v.id in ${tx(f.ids)}` : tx``;
-  const finCols = canFin ? tx`, c.cost_cents, c.cost_status, coalesce(pl.return_eligible and (pl.return_deadline is null or pl.return_deadline >= current_date), false) as return_ok` : tx``;
+  return { w: tx`v.status in ${tx(ON_HAND)} ${age} ${cat} ${brand} ${ids}` };
+}
+/** How many on-hand items match a filter: counted in the database over the whole set, never the length of a page. */
+export async function agedItemsTotal(tx: Tx, f: ItemFilter): Promise<number> {
+  if (f.ids && !f.ids.length) return 0;
+  return (await tx`select count(*)::int as n from v_items v where ${agedWhere(tx, f).w}`)[0].n as number;
+}
+/** One page, oldest first, with the total for the whole filter and the cursor for the next page (null on the last one). */
+export async function agedItemsPage(tx: Tx, f: ItemFilter, canFin: boolean): Promise<{ items: AgedItem[]; total: number; next: string | null }> {
+  const limit = Math.min(Math.max(f.limit ?? AGED_PAGE, 1), 200);
+  const [total, rows] = [await agedItemsTotal(tx, f), await agedItems(tx, { ...f, limit: limit + 1 }, canFin)];
+  const items = rows.slice(0, limit), last = items[items.length - 1];
+  return { items, total, next: rows.length > limit && last ? `${last.age_days}.${last.item_seq}` : null };
+}
+
+/**
+ * On-hand items matching a filter, oldest first. Cost and return eligibility are only read for people cleared for financials.
+ * Always bounded: at most `limit` rows (default 200, never more than 2,000). Use agedItemsPage for lists and agedItemsTotal for counts.
+ */
+export async function agedItems(tx: Tx, f: ItemFilter, canFin: boolean): Promise<AgedItem[]> {
+  if (f.ids && !f.ids.length) return [];
+  const m = /^(\d{1,7})\.(\d{1,15})$/.exec(f.after ?? "");
+  const after = m ? tx`and (v.age_days < ${Number(m[1])} or (v.age_days = ${Number(m[1])} and v.item_seq > ${Number(m[2])}))` : tx``;
+  const finCols = canFin ? tx`, c.cost_cents, c.cost_status, coalesce(pl.return_eligible and (pl.return_deadline is null or pl.return_deadline >= app.today()), false) as return_ok` : tx``;
   const finJoin = canFin ? tx`left join item_costs c on c.item_id = v.id left join purchase_lots pl on pl.id = v.lot_id` : tx``;
   return tx<AgedItem[]>`
-    select v.id, v.item_code, v.display_name, v.brand, v.category, v.size, v.color, v.status, v.age_days, v.location_code, v.photo_path,
+    select v.id, v.item_code, v.item_seq, v.display_name, v.brand, v.category, v.size, v.color, v.status, v.age_days, v.location_code, v.photo_path,
            coalesce((select max(l.price_cents) from listings l where l.item_id = v.id and l.status in ('active','ready','draft')), p.suggested_price_cents)::bigint as price_cents,
            exists (select 1 from listings l where l.item_id = v.id and l.status = 'active') as has_active_listing
            ${finCols}
     from v_items v left join products p on p.id = v.product_id ${finJoin}
-    where v.status in ${tx(ON_HAND)} ${age} ${cat} ${brand} ${ids}
+    where ${agedWhere(tx, f).w} ${after}
     order by v.age_days desc, v.item_seq limit ${Math.min(f.limit ?? 200, 2000)}`;
 }
 
+export const SCENARIO_CAP = 20000;
+/**
+ * Just the two numbers a what-if needs (cost and current price) for a whole set, longest-waiting first.
+ * Bounded at SCENARIO_CAP rows; `total` is the true size of the set so the page can say "the 20,000 longest-waiting of N" when it is larger.
+ */
+export async function scenarioItems(tx: Tx, f: ItemFilter): Promise<{ items: ScenarioItem[]; total: number }> {
+  if (f.ids && !f.ids.length) return { items: [], total: 0 };
+  const total = await agedItemsTotal(tx, f);
+  const rows = await tx<{ cost_cents: number | null; price_cents: number | null }[]>`
+    select c.cost_cents,
+           coalesce((select max(l.price_cents) from listings l where l.item_id = v.id and l.status in ('active','ready','draft')), p.suggested_price_cents)::bigint as price_cents
+    from v_items v left join products p on p.id = v.product_id left join item_costs c on c.item_id = v.id
+    where ${agedWhere(tx, f).w} order by v.age_days desc, v.item_seq limit ${SCENARIO_CAP}`;
+  return { items: rows.map((r) => ({ cost_cents: r.cost_cents === null ? null : Number(r.cost_cents), price_cents: r.price_cents === null ? null : Number(r.price_cents) })), total };
+}
+
 /** Brands and categories that have something on hand, for the "choose a set" pickers. */
-export async function onHandFacets(tx: Tx): Promise<{ brands: string[]; categories: string[] }> {
-  const r = await tx`select array(select distinct brand from v_items where status in ${tx(ON_HAND)} and brand is not null order by 1) as brands,
-                            array(select distinct category from v_items where status in ${tx(ON_HAND)} and category is not null order by 1) as categories`;
-  return { brands: r[0].brands ?? [], categories: r[0].categories ?? [] };
+export const FACET_CAP = 300;
+export async function onHandFacets(tx: Tx): Promise<{ brands: string[]; categories: string[]; moreBrands: boolean; moreCategories: boolean }> {
+  const r = await tx`select array(select distinct p.brand from items i join products p on p.id = i.product_id where i.status in ${tx(ON_HAND)} and p.brand is not null and p.brand <> '' order by 1 limit ${FACET_CAP + 1}) as brands,
+                            array(select distinct p.category from items i join products p on p.id = i.product_id where i.status in ${tx(ON_HAND)} and p.category is not null and p.category <> '' order by 1 limit ${FACET_CAP + 1}) as categories`;
+  const brands = (r[0].brands ?? []) as string[], categories = (r[0].categories ?? []) as string[];
+  return { brands: brands.slice(0, FACET_CAP), categories: categories.slice(0, FACET_CAP), moreBrands: brands.length > FACET_CAP, moreCategories: categories.length > FACET_CAP };
 }
 
 // ---------- actions on items (each one either creates a to-do or makes a safe internal change) ----------
@@ -166,7 +225,7 @@ async function freeItems(tx: Tx, itemIds: string[]) {
 export async function planningShows(tx: Tx) {
   return tx<{ id: string; title: string; scheduled_at: Date | null; status: string; queued: number }[]>`
     select s.id, s.title, s.scheduled_at, s.status, (select count(*)::int from show_items si where si.show_id = s.id) as queued
-    from shows s where s.status in ('planning','ready') order by s.scheduled_at nulls last, s.created_at`;
+    from shows s where s.status in ('planning','ready') order by s.scheduled_at nulls last, s.created_at limit 50`;
 }
 
 /** Put items at the end of a show's line-up. Only shows still being planned; items already in the line-up are left alone. */
@@ -230,12 +289,17 @@ export async function proposeMarkdown(tx: Tx, itemIds: string[], percentOffBp: n
 }
 
 export type Proposal = { id: string; kind: string; title: string; detail: string | null; item_code: string | null; display_name: string | null; from_cents: number | null; to_cents: number | null; channel_name: string | null; created_at: Date };
-export async function openProposals(tx: Tx): Promise<Proposal[]> {
+export const PROPOSAL_PAGE = 50;
+/** How many price suggestions are waiting in all (the list below shows them a page at a time). */
+export async function openProposalsTotal(tx: Tx): Promise<number> {
+  return (await tx`select count(*)::int as n from tasks where status = 'open' and kind in ('markdown_proposal','update_price')`)[0].n as number;
+}
+export async function openProposals(tx: Tx, limit = PROPOSAL_PAGE): Promise<Proposal[]> {
   return tx<Proposal[]>`
     select t.id, t.kind, t.title, t.detail, v.item_code, v.display_name, (t.data->>'from')::bigint as from_cents, (t.data->>'to')::bigint as to_cents,
            (select c.name from listings l join channels c on c.id = l.channel_id where l.id = t.listing_id) as channel_name, t.created_at
     from tasks t left join v_items v on v.id = t.item_id
-    where t.status = 'open' and t.kind in ('markdown_proposal','update_price') order by t.created_at desc limit 200`;
+    where t.status = 'open' and t.kind in ('markdown_proposal','update_price') order by t.created_at desc, t.id limit ${Math.min(Math.max(limit, 1), 500)}`;
 }
 
 /** The explicit approval. Applies a proposed price to a listing that is not live yet, or records that she changed a live one herself. */
@@ -264,9 +328,10 @@ export async function markGone(tx: Tx, itemIds: string[], status: "donated" | "d
   const admin = (await tx`select app.is_admin() as ok`)[0].ok;
   if (!admin) throw new UserError("Only the owner can mark items donated or disposed.");
   const items = await freeItems(tx, itemIds);
+  const today = (await businessDay(tx)).day;
   let delistTasks = 0;
   for (const it of items) {
-    await tx`update items set status = ${status}, notes = concat_ws(E'\n', notes, ${`Marked ${status} on ${new Date().toISOString().slice(0, 10)}`}::text) where id = ${it.id}`;
+    await tx`update items set status = ${status}, notes = concat_ws(E'\n', notes, ${`Marked ${status} on ${today}`}::text) where id = ${it.id}`;
     await tx`update listings set status = 'ended' where item_id = ${it.id} and status in ('draft','ready')`;
     const live = await tx`update listings l set status = 'delist_needed' where l.item_id = ${it.id} and l.status = 'active'
                           returning l.id, (select name from channels c where c.id = l.channel_id) as channel_name`;
@@ -297,7 +362,7 @@ export async function createActionTask(tx: Tx, itemIds: string[], action: Action
   if (!items.length) throw new UserError("None of those items are available.");
   if (action === "return_supplier") {
     const ok = await tx`select i.id from items i join purchase_lots pl on pl.id = i.lot_id
-                        where i.id in ${tx(items.map((i) => i.id))} and pl.return_eligible and (pl.return_deadline is null or pl.return_deadline >= current_date)`;
+                        where i.id in ${tx(items.map((i) => i.id))} and pl.return_eligible and (pl.return_deadline is null or pl.return_deadline >= app.today())`;
     if (ok.length !== items.length) throw new UserError("Some of those can't go back: their purchase isn't marked returnable, or the return window has closed.");
   }
   const codes = items.map((i) => i.item_code);

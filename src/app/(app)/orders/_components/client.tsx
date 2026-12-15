@@ -1,8 +1,7 @@
 "use client";
-import { useEffect, useState, useTransition } from "react";
+import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui";
-import { cn } from "@/lib/cn";
 import type { Result } from "@/lib/action";
 
 type BtnProps = React.ComponentProps<typeof Button>;
@@ -65,37 +64,6 @@ export function chime() {
     osc.connect(gain).connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.16);
     setTimeout(() => ctx.close().catch(() => {}), 500);
   } catch { /* optional */ }
-}
-
-export type Urgency = "overdue" | "today" | "tomorrow" | "later" | "none";
-/** How soon a ship-by date is, by calendar day on this device. */
-export function urgencyOf(iso: string | null, now: Date = new Date()): Urgency {
-  if (!iso) return "none";
-  const d = new Date(iso);
-  if (d.getTime() < now.getTime()) return "overdue";
-  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = Math.round((day(d) - day(now)) / 86400000);
-  return diff === 0 ? "today" : diff === 1 ? "tomorrow" : "later";
-}
-const urgencyStyle: Record<Urgency, string> = {
-  overdue: "bg-rose text-white", today: "bg-amber-soft text-[#8a6420]", tomorrow: "bg-blush-soft text-blush-deep", later: "bg-taupe-soft text-charcoal", none: "bg-taupe-soft text-charcoal-soft",
-};
-
-/** Ship-by date with urgency in words (never color alone). Worked out on the device so "today" means her today. */
-export function Deadline({ iso, className }: { iso: string | null; className?: string }) {
-  const [now, setNow] = useState<Date | null>(null);
-  useEffect(() => {
-    const tick = () => setNow(new Date());
-    const first = setTimeout(tick, 0), every = setInterval(tick, 60000); // keeps "today" honest if the page stays open
-    return () => { clearTimeout(first); clearInterval(every); };
-  }, []);
-  if (!iso) return <span className={cn("inline-flex rounded-full px-3 py-1 text-sm font-medium", urgencyStyle.none, className)}>No ship-by date</span>;
-  const d = new Date(iso);
-  if (!now) return <span className={cn("inline-flex rounded-full px-3 py-1 text-sm font-medium", urgencyStyle.later, className)}>Ship by {iso.slice(0, 10)}</span>;
-  const u = urgencyOf(iso, now);
-  const date = d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
-  const text = u === "overdue" ? `Overdue. Was due ${date}` : u === "today" ? "Ship today" : u === "tomorrow" ? "Ship tomorrow" : `Ship by ${date}`;
-  return <span className={cn("inline-flex rounded-full px-3 py-1 text-sm font-semibold", urgencyStyle[u], className)}>{text}</span>;
 }
 
 export function CopyButton({ text, label, className }: { text: string; label: string; className?: string }) {

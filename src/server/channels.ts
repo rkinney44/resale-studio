@@ -136,3 +136,25 @@ export async function createChannel(tx: Tx, rawName: string): Promise<Channel> {
   const rows = await tx`insert into channels (key, name, sort) values (${key}, ${name}, ${sort}) returning key`;
   return (await getChannel(tx, rows[0].key))!;
 }
+
+// ---------- automatic or by hand ----------
+
+/**
+ * Marketplaces where this app itself changes live listings (quantity, take-downs, price). A place is only listed here
+ * once an integration really performs those updates and has been verified. None does today, so this is empty and every
+ * place reads "you update this one by hand", whatever its "how you work with it" setting says.
+ */
+const LISTING_UPDATES_AUTOMATIC: ReadonlySet<string> = new Set<string>();
+
+export type ListingSync = { automatic: boolean; label: string; detail: string };
+/** Does this app update listings on this marketplace by itself? The honest answer, for the indicator on every screen. */
+export function listingSync(ch: Pick<Channel, "key" | "name" | "integration_mode"> | null | undefined): ListingSync {
+  if (ch && LISTING_UPDATES_AUTOMATIC.has(ch.key)) return { automatic: true, label: "Updates automatically", detail: `This app changes your ${ch.name} listings for you.` };
+  const name = ch?.name ?? "this marketplace";
+  return {
+    automatic: false, label: "You update this one by hand",
+    detail: ch?.integration_mode === "api"
+      ? `${name} is marked as connected, but nothing in this app changes its listings yet. Quantities, prices and take-downs are still yours to do there; the app tells you when.`
+      : `Nothing in this app changes your ${name} listings. When a quantity, price or take-down is needed, it shows up under Listings to update.`,
+  };
+}

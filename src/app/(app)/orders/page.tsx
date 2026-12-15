@@ -2,11 +2,11 @@ import Link from "next/link";
 import { can, requireUser } from "@/lib/auth";
 import { fileUrls } from "@/lib/storage";
 import { cn } from "@/lib/cn";
-import { EmptyState, LinkButton, Notice, PageHeader, SectionTitle, Thumb } from "@/components/ui";
-import { DONE_STATUSES, listDelistTasks, listOrders, orderCounts } from "@/server/orders";
-import { completeDelistAction } from "./actions";
-import { ActionButton } from "./_components/client";
+import { EmptyState, LinkButton, Notice, PageHeader, SectionTitle } from "@/components/ui";
+import { groupUpdateTasks, listUpdateTasks } from "@/server/listings";
+import { DONE_STATUSES, listOrders, orderCounts } from "@/server/orders";
 import { OrderCard } from "./_components/order-card";
+import { UpdateInbox } from "./_components/update-inbox";
 
 export const metadata = { title: "Orders" };
 
@@ -34,12 +34,12 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
   const { orders, counts, tasks } = await ctx.db(async (tx) => ({
     orders: await listOrders(tx, tab.statuses),
     counts: await orderCounts(tx),
-    tasks: await listDelistTasks(tx),
+    tasks: await listUpdateTasks(tx),
   }));
   const lines = orders.flatMap((o) => o.lines);
   const urls = await fileUrls([...lines.map((l) => l.photo_path), ...tasks.map((t) => t.photo_path)]);
-  const photos: Record<string, string | null> = Object.fromEntries(lines.map((l, n) => [l.item_id, urls[n]]));
-  const taskPhotos = urls.slice(lines.length);
+  const photos: Record<string, string | null> = Object.fromEntries(lines.map((l, n) => [l.sale_id, urls[n]]));
+  const taskPhotos: Record<string, string | null> = Object.fromEntries(tasks.map((t, n) => [t.id, urls[lines.length + n]]));
   const count = (statuses: readonly string[]) => statuses.reduce((s, k) => s + (counts[k] ?? 0), 0);
 
   return (
@@ -47,25 +47,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       <PageHeader title="Orders" subtitle="Pick, pack and ship."
         action={can(ctx, "finance") ? <LinkButton href="/orders/new" variant="secondary" size="sm">New order</LinkButton> : undefined} />
 
-      {tasks.length > 0 && (
-        <section aria-labelledby="takedown" className="mb-6 rounded-[var(--radius-card)] border-2 border-rose bg-rose-soft p-4 animate-pop">
-          <h2 id="takedown" className="font-display text-xl text-rose">Take these down now</h2>
-          <p className="mt-1 text-sm">These sold somewhere else but are still listed. Remove each listing on that marketplace so it can&apos;t sell twice, then tap the button.</p>
-          <ul className="mt-3 space-y-3">
-            {tasks.map((t, n) => (
-              <li key={t.id} className="flex flex-wrap items-center gap-3 rounded-2xl bg-paper p-3">
-                <Thumb src={taskPhotos[n]} alt={t.display_name ?? "Item"} className="h-14 w-14 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium">{t.item_code ?? "Item"} · {t.display_name ?? t.title}</div>
-                  <div className="text-sm">Still listed on <span className="font-semibold">{t.channel_name ?? "another marketplace"}</span>{t.external_id ? ` (listing ${t.external_id})` : ""}</div>
-                  {t.external_url && /^https:\/\//i.test(t.external_url) && <a href={t.external_url} target="_blank" rel="noreferrer noopener" className="text-sm underline">Open that listing</a>}
-                </div>
-                {canFulfill && <ActionButton action={completeDelistAction.bind(null, t.id)} variant="danger" wrapClassName="w-full sm:w-auto" className="w-full">Done, I removed it</ActionButton>}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      {tasks.length > 0 && <div className="mb-6 animate-pop"><UpdateInbox groups={groupUpdateTasks(tasks)} photos={taskPhotos} canFulfill={canFulfill} isAdmin={ctx.isAdmin} compact /></div>}
 
       {!canFulfill && <div className="mb-4"><Notice tone="blush">Your account can look at orders but not change them.</Notice></div>}
 
@@ -73,6 +55,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
         <LinkButton href="/orders/pick" size="lg" className="w-full">Picking list{counts.awaiting_fulfillment ? ` (${counts.awaiting_fulfillment})` : ""}</LinkButton>
         <LinkButton href="/orders/hold" size="lg" variant="secondary" className="w-full">Holds</LinkButton>
       </div>
+      <p className="mt-3 text-center text-sm"><Link href="/stock" className="underline">What&apos;s available</Link> shows every item: available, on hold, sold, returned and damaged.</p>
 
       <nav aria-label="Order status" className="-mx-4 mt-5 flex gap-2 overflow-x-auto px-4 pb-2">
         {TABS.map((t) => (

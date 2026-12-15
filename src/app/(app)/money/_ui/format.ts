@@ -1,3 +1,7 @@
+// Dates on the money, sales and purchases screens. Everything goes through src/lib/time.ts, so every date and
+// every "today" is in the business time zone the owner chose, wherever the server runs.
+import { fmtDate, fmtTime, todayISO } from "@/lib/time";
+
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 /** "2026-03-05" to "Mar 5, 2026" without any time zone shifting. */
 export function fmtDay(s: string | null | undefined, blank = "No date"): string {
@@ -5,21 +9,22 @@ export function fmtDay(s: string | null | undefined, blank = "No date"): string 
   const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
   return m ? `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}` : s;
 }
+/** A moment as a date in the business time zone: "Mar 5, 2026". */
 export function fmtMoment(d: Date | string | null | undefined): string {
-  if (!d) return "";
-  return new Date(d).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return fmtDate(d);
 }
+/** A moment with its time in the business time zone: "Mar 5, 2026, 2:30 PM". */
 export function fmtMomentTime(d: Date | string | null | undefined): string {
   if (!d) return "";
-  return new Date(d).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+  return `${fmtDate(d)}, ${fmtTime(d)}`;
 }
+/** Today in the business time zone, as YYYY-MM-DD for date inputs. */
 export function today(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return todayISO();
 }
+/** The calendar day a moment falls on in the business time zone, as YYYY-MM-DD. */
 export function dayOf(d: Date | string): string {
-  const x = new Date(d);
-  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+  return todayISO(new Date(d));
 }
 export const COST_WORDS: Record<string, { label: string; tone: "sage" | "amber" | "neutral" }> = {
   verified: { label: "Exact cost", tone: "sage" },

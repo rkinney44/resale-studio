@@ -6,11 +6,10 @@ import { Scanner } from "@/components/scanner";
 import { Badge, Button, Card, Notice, Progress, SectionTitle, Thumb, buttonClass } from "@/components/ui";
 import { cn } from "@/lib/cn";
 import { classifyScan } from "@/lib/codes";
-import { finishCount, markItemsMissing, moveItemsHere, startCount, type AuditRow } from "../actions";
+import { discardCount, finishCount, markItemsMissing, moveItemsHere, saveCountDraft, startCount, type AuditRow } from "../actions";
 
-type Started = { location: { id: string; code: string; name: string | null }; expected: AuditRow[]; startedAt: string };
+type Started = { location: { id: string; code: string; name: string | null }; expected: AuditRow[]; startedAt: string; auditId: string };
 type Result = Extract<Awaited<ReturnType<typeof finishCount>>, { ok: true }>["data"];
-const KEY = "rs-bin-count";
 
 function ItemLine({ item, right }: { item: AuditRow; right?: React.ReactNode }) {
   return (
@@ -23,7 +22,11 @@ function ItemLine({ item, right }: { item: AuditRow; right?: React.ReactNode }) 
   );
 }
 
-export function Audit({ initialBin, canFix }: { initialBin: string | null; canFix: boolean }) {
+/**
+ * Counting a bin. What has been scanned is saved on the server after every scan, so the count carries on after a
+ * reload, a closed tab, a dead battery or a switch to another phone. `resuming` is how many scans an unfinished count already has.
+ */
+export function Audit({ initialBin, resuming, canFix }: { initialBin: string | null; resuming: number | null; canFix: boolean }) {
   const [started, setStarted] = useState<Started | null>(null);
   const [scanned, setScanned] = useState<string[]>([]);
   const [last, setLast] = useState<{ ok: boolean; text: string } | null>(null);
@@ -31,32 +34,36 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
   const [result, setResult] = useState<Result | null>(null);
   const [done, setDone] = useState<{ missing: string[]; moved: string[] }>({ missing: [], moved: [] });
   const [pending, start] = useTransition();
+  const [unsaved, setUnsaved] = useState(false);
+  const [carried, setCarried] = useState<number | null>(null);
   const booted = useRef(false);
+  const saving = useRef<Promise<void>>(Promise.resolve());
 
-  const begin = useCallback((raw: string, keep?: string[]) => {
+  const begin = useCallback((raw: string) => {
     setError(null);
     start(async () => {
       const r = await startCount(raw);
       if (!r.ok) { setError(r.error); return; }
-      setStarted(r.data); setScanned(keep ?? []); setLast(null); setResult(null); setDone({ missing: [], moved: [] });
+      // the server hands back anything already scanned in an unfinished count of this bin
+      setStarted(r.data); setScanned(r.data.scanned); setCarried(r.data.scanned.length || null); setLast(null); setResult(null); setDone({ missing: [], moved: [] }); setUnsaved(false);
     });
   }, []);
 
-  // pick up where she left off if the page was closed mid-count, or start from the bin in the link
+  // carry on an unfinished count (found by the server), or start from the bin in the link
   useEffect(() => {
     if (booted.current) return; booted.current = true;
-    let code = initialBin, keep: string[] | undefined;
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(KEY) ?? "null") as { code: string; scanned: string[] } | null;
-      if (saved?.code && (!initialBin || saved.code === initialBin) && saved.scanned?.length) { code = saved.code; keep = saved.scanned; }
-    } catch { /* nothing saved */ }
-    if (!code) return;
-    const timer = setTimeout(() => begin(code, keep), 0);
+    if (!initialBin) return;
+    const timer = setTimeout(() => begin(initialBin), 0);
     return () => clearTimeout(timer);
   }, [initialBin, begin]);
-  useEffect(() => {
-    try { if (started && !result) sessionStorage.setItem(KEY, JSON.stringify({ code: started.location.code, scanned })); else if (result) sessionStorage.removeItem(KEY); } catch { /* private mode */ }
-  }, [started, scanned, result]);
+
+  // save after every scan, one request at a time and always the latest list
+  const persist = useCallback((auditId: string, list: string[]) => {
+    saving.current = saving.current.then(async () => {
+      try { const r = await saveCountDraft(auditId, list); setUnsaved(!r.ok); }
+      catch { setUnsaved(true); }
+    });
+  }, []);
 
   const onItem = (raw: string) => {
     if (!started) return;
@@ -64,7 +71,9 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
     if (c.kind === "location") { setLast(c.value === started.location.code ? { ok: true, text: `That's this bin. Keep scanning the items inside it.` } : { ok: false, text: `That's the label for ${c.value}. You're counting ${started.location.code}.` }); return; }
     const code = c.kind === "item" ? c.value : raw.trim();
     if (scanned.includes(code)) { setLast({ ok: true, text: `${code} was already counted.` }); return; }
-    setScanned((s) => [...s, code]);
+    const next = [...scanned, code];
+    setScanned(next);
+    persist(started.auditId, next);
     const exp = started.expected.find((e) => e.item_code === code);
     setLast(exp ? { ok: true, text: `${code} · ${exp.display_name}` } : c.kind === "item" ? { ok: false, text: `${code} isn't recorded in this bin. It's noted. Keep going.` } : { ok: false, text: `"${code}" isn't an item label. It's noted.` });
   };
@@ -72,9 +81,12 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
   const finish = () => {
     if (!started) return;
     setError(null);
-    start(async () => { const r = await finishCount(started.location.id, scanned, started.startedAt); if (r.ok) setResult(r.data); else setError(r.error); });
+    start(async () => { await saving.current; const r = await finishCount(started.location.id, scanned, started.startedAt, started.auditId); if (r.ok) setResult(r.data); else setError(r.error); });
   };
-  const reset = () => { setStarted(null); setScanned([]); setResult(null); setLast(null); setError(null); try { sessionStorage.removeItem(KEY); } catch { /* ignore */ } };
+  const reset = (discard = false) => {
+    if (discard && started && !result) void discardCount(started.auditId);
+    setStarted(null); setScanned([]); setResult(null); setLast(null); setError(null); setCarried(null); setUnsaved(false);
+  };
 
   // ----- step 1: which bin -----
   if (!started) {
@@ -83,7 +95,7 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
         <Card className="space-y-3">
           <h2 className="font-display text-lg">Step 1. Scan the shelf or bin label</h2>
           <Scanner onScan={(raw) => begin(raw)} placeholder="Scan or type, like A-03-02" paused={pending} />
-          {pending && <p className="text-sm text-charcoal-soft" role="status">Looking that up…</p>}
+          {pending && <p className="text-sm text-charcoal-soft" role="status">{resuming ? "Picking up your count where you left off…" : "Looking that up…"}</p>}
         </Card>
         {error && <Notice tone="rose">{error}</Notice>}
       </div>
@@ -124,7 +136,7 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
               })}>Mark {missingLeft.length === 1 ? "it" : `these ${missingLeft.length}`} as missing</Button>
             )}
             {done.missing.length > 0 && <p className="mt-2 text-sm text-charcoal-soft">A reminder to look for {done.missing.length === 1 ? "it" : "them"} was added to the to-do list. If one turns up, scan it into any bin and it&rsquo;s marked found.</p>}
-            {!canFix && <p className="mt-2 text-sm text-charcoal-soft">Let the owner know. Your account can&rsquo;t mark items missing.</p>}
+            {!canFix && <p className="mt-2 text-sm text-charcoal-soft">Let the owner know. Your account can look but can&rsquo;t change items.</p>}
           </section>
         )}
 
@@ -147,7 +159,7 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
         {result.unknown.length > 0 && <Notice tone="amber" title="Scanned, but not items in the system">{result.unknown.join(", ")}</Notice>}
 
         <div className="grid grid-cols-2 gap-2">
-          <Button onClick={reset}>Count another bin</Button>
+          <Button onClick={() => reset()}>Count another bin</Button>
           <Link href={`/locations/${encodeURIComponent(result.location.code)}`} className={buttonClass("secondary")}>Open {result.location.code}</Link>
         </div>
       </div>
@@ -162,9 +174,11 @@ export function Audit({ initialBin, canFix }: { initialBin: string | null; canFi
       <Card className="space-y-3">
         <div className="flex items-baseline justify-between gap-2">
           <h2 className="font-display text-lg">Step 2. Scan every item in {started.location.code}</h2>
-          <button type="button" onClick={() => { if (scanned.length === 0 || window.confirm("Start over with a different bin? This count won't be saved.")) reset(); }} className="min-h-11 shrink-0 px-1 text-sm font-medium text-sage-deep underline underline-offset-4">Change bin</button>
+          <button type="button" onClick={() => { if (scanned.length === 0 || window.confirm("Start over with a different bin? This count won't be kept.")) reset(true); }} className="min-h-11 shrink-0 px-1 text-sm font-medium text-sage-deep underline underline-offset-4">Change bin</button>
         </div>
+        {carried !== null && <Notice tone="sage" title="Carrying on where you left off">{carried.toLocaleString()} {carried === 1 ? "scan was" : "scans were"} already saved for this bin. Keep going from there.</Notice>}
         <Scanner onScan={onItem} placeholder="Scan an item label" paused={pending} />
+        {unsaved && <Notice tone="amber" title="Not saved yet">The last scan hasn&rsquo;t reached the server. It will be sent with the next scan, or when you finish. Stay on this screen until the connection is back.</Notice>}
         <div aria-live="polite">{last && <div className={cn("rounded-2xl px-3 py-2 text-sm animate-pop", last.ok ? "bg-sage-soft text-sage-deep" : "bg-amber-soft text-[#8a6420]")}>{last.text}</div>}</div>
         {started.expected.length > 0
           ? <Progress value={foundCount} max={started.expected.length} label="Found so far" />

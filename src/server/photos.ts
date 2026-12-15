@@ -1,9 +1,12 @@
 // Photography mode: shot lists, saving originals untouched, ordering, and AI suggestions a person confirms field by field.
 // Every function takes a transaction already running as the signed-in user. No Next.js imports.
 import { randomUUID } from "crypto";
+import decodeHeic from "heic-decode";
+import { encode as encodeJpeg } from "jpeg-js";
 import type { Tx } from "@/lib/db";
 import { classifyScan } from "@/lib/codes";
 import { getFile, putFile } from "@/lib/storage";
+import { withIdempotency } from "@/lib/uploads";
 import { UserError } from "@/server/core";
 import type { AiResult, Identification, Suggested } from "@/server/ai";
 
@@ -67,7 +70,14 @@ export function isTemplateKey(v: unknown): v is TemplateKey { return typeof v ==
 
 // ---------- items and their photos ----------
 
-export type PhotoRow = { id: string; storage_path: string; shot_type: string; sort: number; is_original: boolean; bytes: number | null; created_at: Date };
+export type PhotoRow = {
+  id: string; storage_path: string; shot_type: string; sort: number; is_original: boolean; bytes: number | null; created_at: Date;
+  /** a JPEG made for showing a photo browsers can't draw (HEIC). The original at storage_path is never changed. */
+  display_path: string | null; mime: string | null;
+  /** true when the original is in a format most browsers can't show and no display copy exists yet */
+  needs_display_copy: boolean;
+};
+const PHOTO_COLS = "id, storage_path, shot_type, sort, is_original, bytes, created_at, display_path, mime, needs_display_copy";
 export type PhotoItem = {
   id: string; item_code: string; status: string; display_name: string; brand: string | null; size: string | null; color: string | null;
   condition: string | null; defects: string | null; product_id: string | null; variant_id: string | null; photo_template: TemplateKey | null;
@@ -86,7 +96,7 @@ export async function photoItem(tx: Tx, rawCode: string): Promise<{ item: PhotoI
 }
 
 export function itemPhotos(tx: Tx, itemId: string) {
-  return tx<PhotoRow[]>`select id, storage_path, shot_type, sort, is_original, bytes, created_at from photos where item_id = ${itemId} order by sort, created_at`;
+  return tx<PhotoRow[]>`select ${tx.unsafe(PHOTO_COLS)} from photos where item_id = ${itemId} order by sort, created_at`;
 }
 
 export type QueueItem = { id: string; item_code: string; display_name: string; size: string | null; color: string | null; location_code: string | null; age_days: number };
@@ -109,14 +119,68 @@ export function extFor(mime: string, filename?: string | null): string | null {
 }
 /** Where the smaller copy made for AI reading lives. It is never shown or listed; the original is the photo. */
 export function aiCopyPath(storagePath: string): string { return storagePath.replace(/\.[a-z0-9]+$/i, "") + ".ai.jpg"; }
+/** Where the JPEG display copy of a photo lives: next to the original, `<uuid>.view.jpg`. */
+export function displayCopyPath(storagePath: string): string { return storagePath.replace(/\.[a-z0-9]+$/i, "") + ".view.jpg"; }
+/** True for formats most browsers outside Apple's can't draw. */
+export function needsDisplayCopy(storagePath: string): boolean { return /\.(heic|heif)$/i.test(storagePath); }
+/**
+ * The file to show for a photo: its display copy when there is one, otherwise the original.
+ * Every thumbnail and gallery should use this instead of storage_path. Downloads and backups keep using storage_path (the original).
+ */
+export function photoDisplayPath(row: { storage_path: string; display_path?: string | null }): string { return row.display_path || row.storage_path; }
+const isJpeg = (b: Buffer | Uint8Array) => b.byteLength > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+const MAX_DISPLAY_BYTES = 6 * 1024 * 1024;
+
+export const DISPLAY_LONGEST_SIDE = 2048;
+const DISPLAY_QUALITY = 85;
+
+/** Shrink RGBA pixels so the longest side is at most `max`, averaging each block of source pixels (no sharpening, no filters). */
+export function shrinkRgba(src: Uint8Array | Uint8ClampedArray, w: number, h: number, max = DISPLAY_LONGEST_SIDE): { data: Uint8Array; width: number; height: number } {
+  const scale = Math.min(1, max / Math.max(w, h));
+  if (scale === 1) return { data: src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength), width: w, height: h };
+  const W = Math.max(1, Math.round(w * scale)), H = Math.max(1, Math.round(h * scale));
+  const out = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.floor((y * h) / H), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * h) / H));
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.floor((x * w) / W), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * w) / W));
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = (yy * w + xx) * 4; r += src[i]; g += src[i + 1]; b += src[i + 2]; n++; }
+      const o = (y * W + x) * 4;
+      out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
+    }
+  }
+  return { data: out, width: W, height: H };
+}
+
+/**
+ * Server-side JPEG display copy of a HEIC/HEIF original, for browsers that can't draw HEIC. Decoded with heic-decode
+ * (libheif compiled to WebAssembly, no native code), shrunk to at most 2048 pixels on the longest side, saved as
+ * JPEG quality 85 with jpeg-js. The original is never touched. Returns null for anything that isn't a readable HEIC,
+ * and never throws: a photo that can't be converted simply stays marked as needing a display copy.
+ */
+export async function serverDisplayCopy(data: Buffer | Uint8Array, mime: string): Promise<Buffer | null> {
+  const m = (mime || "").toLowerCase();
+  if (m && m !== "image/heic" && m !== "image/heif") return null;
+  try {
+    const img = await decodeHeic({ buffer: data });
+    if (!img?.width || !img?.height || !img.data?.length) return null;
+    const small = shrinkRgba(img.data, img.width, img.height);
+    const jpeg = encodeJpeg({ data: small.data, width: small.width, height: small.height }, DISPLAY_QUALITY).data;
+    return isJpeg(jpeg) && jpeg.byteLength <= MAX_DISPLAY_BYTES ? Buffer.from(jpeg) : null;
+  } catch { return null; }
+}
 
 /**
  * Save a photo exactly as it came off the camera: same bytes, no resizing, no filters, no edits.
  * `aiCopy` is an optional small JPEG the phone makes only so AI can read it quickly; it never replaces the original.
+ * `displayCopy` is an optional JPEG the phone makes so a HEIC original can be shown in any browser; it is stored beside the
+ * original as `<uuid>.view.jpg`. `idempotencyKey` makes a retried upload safe: the same key never creates a second photo.
  */
 export async function savePhoto(tx: Tx, a: {
   itemId: string; itemCode: string; data: Buffer | Uint8Array; mime: string; filename?: string | null; shotType: string;
   width?: number | null; height?: number | null; userId?: string | null; aiCopy?: Buffer | Uint8Array | null;
+  displayCopy?: Buffer | Uint8Array | null; idempotencyKey?: string | null;
 }): Promise<PhotoRow> {
   const ext = extFor(a.mime, a.filename);
   if (!ext) throw new UserError("That file isn't a photo this app can keep. Use the camera, or pick a JPEG, PNG, HEIC or WebP picture.");
@@ -125,18 +189,57 @@ export async function savePhoto(tx: Tx, a: {
   if (classifyScan(a.itemCode).kind !== "item") throw new UserError("That item wasn't found.");
   const exists = (await tx`select 1 from items where id = ${a.itemId} and item_code = ${a.itemCode}`).length;
   if (!exists) throw new UserError("That item wasn't found.");
-  const path = `photos/${a.itemCode}/${randomUUID()}.${ext}`;
-  // the row goes in first so a person without permission is refused before any file is written
-  const row = (await tx<PhotoRow[]>`
-    insert into photos (item_id, storage_path, shot_type, is_original, width, height, bytes, sort, taken_by)
-    values (${a.itemId}, ${path}, ${shotKey(a.shotType)}, true, ${a.width ?? null}, ${a.height ?? null}, ${a.data.byteLength},
-            (select coalesce(max(sort), 0) + 1 from photos where item_id = ${a.itemId}), ${a.userId ?? null})
-    returning id, storage_path, shot_type, sort, is_original, bytes, created_at`)[0];
-  await putFile(path, a.data, a.mime || "application/octet-stream");
-  if (a.aiCopy && a.aiCopy.byteLength && a.aiCopy.byteLength < 4 * 1024 * 1024) {
-    try { await putFile(aiCopyPath(path), a.aiCopy, "image/jpeg"); } catch { /* the original is saved; AI can still try the original */ }
-  }
+  const save = async (): Promise<{ id: string }> => {
+    const path = `photos/${a.itemCode}/${randomUUID()}.${ext}`;
+    const mime = (a.mime || "").toLowerCase() || (ext === "jpg" ? "image/jpeg" : `image/${ext}`);
+    // the row goes in first so a person without permission is refused before any file is written
+    const row = (await tx<{ id: string }[]>`
+      insert into photos (item_id, storage_path, shot_type, is_original, width, height, bytes, sort, taken_by, mime, needs_display_copy)
+      values (${a.itemId}, ${path}, ${shotKey(a.shotType)}, true, ${a.width ?? null}, ${a.height ?? null}, ${a.data.byteLength},
+              (select coalesce(max(sort), 0) + 1 from photos where item_id = ${a.itemId}), ${a.userId ?? null}, ${mime}, ${needsDisplayCopy(path)})
+      returning id`)[0];
+    await putFile(path, a.data, a.mime || "application/octet-stream");
+    if (a.aiCopy && a.aiCopy.byteLength && a.aiCopy.byteLength < 4 * 1024 * 1024) {
+      try { await putFile(aiCopyPath(path), a.aiCopy, "image/jpeg"); } catch { /* the original is saved; AI can still try the original */ }
+    }
+    // the phone's own JPEG copy when it sent a usable one; otherwise, for a HEIC, the server makes one
+    const sent = a.displayCopy && a.displayCopy.byteLength && a.displayCopy.byteLength <= MAX_DISPLAY_BYTES && isJpeg(a.displayCopy) ? a.displayCopy : null;
+    const view = sent ?? (needsDisplayCopy(path) ? await serverDisplayCopy(a.data, mime) : null);
+    if (view) {
+      try {
+        await putFile(displayCopyPath(path), view, "image/jpeg");
+        await tx`update photos set display_path = ${displayCopyPath(path)}, needs_display_copy = false where id = ${row.id}`;
+      } catch { /* the original is saved; the photo stays marked as needing a display copy */ }
+    }
+    return { id: row.id };
+  };
+  // without a signed-in user there is nothing to tie a key to, so the save simply runs
+  const saved = a.userId ? await withIdempotency(tx, a.idempotencyKey, a.userId, save) : await save();
+  const row = saved ? (await tx<PhotoRow[]>`select ${tx.unsafe(PHOTO_COLS)} from photos where id = ${saved.id}`)[0] : undefined;
+  // a retry of a photo that was saved and has since been removed: nothing to do, and nothing is created again
+  if (!row) throw new UserError("That photo was already saved earlier and has since been removed.");
   return row;
+}
+
+/**
+ * Add a display copy to a photo that has none yet (a HEIC saved from a browser that couldn't read it, later opened in one that can).
+ * Never touches the original and never replaces an existing display copy.
+ */
+export async function attachDisplayCopy(tx: Tx, photoId: string, displayCopy: Buffer | Uint8Array): Promise<PhotoRow> {
+  if (!displayCopy.byteLength || displayCopy.byteLength > MAX_DISPLAY_BYTES || !isJpeg(displayCopy)) throw new UserError("That preview couldn't be used.");
+  const p = (await tx<PhotoRow[]>`select ${tx.unsafe(PHOTO_COLS)} from photos where id = ${photoId} for update`)[0];
+  if (!p) throw new UserError("That photo wasn't found.");
+  if (p.display_path) return p;
+  const path = displayCopyPath(p.storage_path);
+  const r = await tx<PhotoRow[]>`update photos set display_path = ${path}, needs_display_copy = false where id = ${photoId} returning ${tx.unsafe(PHOTO_COLS)}`;
+  if (!r.length) throw new UserError("Your account can't add photos.");
+  await putFile(path, displayCopy, "image/jpeg");
+  return r[0];
+}
+
+/** Photos whose original can't be shown in most browsers and that have no display copy yet, oldest first. */
+export function photosNeedingDisplayCopy(tx: Tx, limit = 200) {
+  return tx<(PhotoRow & { item_id: string | null })[]>`select ${tx.unsafe(PHOTO_COLS)}, item_id from photos where needs_display_copy and display_path is null order by created_at limit ${limit}`;
 }
 
 /** Remove a photo from an item. Row level security only lets the owner or a partner do this. */
@@ -164,26 +267,28 @@ export async function setCover(tx: Tx, itemId: string, photoId: string): Promise
 
 // ---------- AI suggestions ----------
 
-export const AI_FIELDS = ["brand", "product_type", "style", "color", "pattern", "size", "material", "condition", "defects", "possible_product", "keywords"] as const;
+export const AI_FIELDS = ["brand", "product_type", "subcategory", "style", "color", "pattern", "size", "material", "condition", "defects", "possible_product", "keywords"] as const;
 export type AiField = (typeof AI_FIELDS)[number];
 export const AI_FIELD_NAMES: Record<AiField, string> = {
-  brand: "Brand", product_type: "Type of item", style: "Style", color: "Color", pattern: "Pattern", size: "Size on the tag", material: "Material",
+  brand: "Brand", product_type: "Category", subcategory: "More specific kind", style: "Style", color: "Color", pattern: "Pattern", size: "Size on the tag", material: "Material",
   condition: "Condition", defects: "Flaws seen", possible_product: "Might be this product", keywords: "Search words",
 };
-/** Fields that are saved onto the item or its product when accepted. Search words are kept with the suggestion for listing time. */
-export const APPLY_FIELDS: AiField[] = ["brand", "product_type", "style", "color", "pattern", "size", "material", "condition", "defects", "possible_product"];
+/** Fields that are saved onto the item or its product when accepted. Search words are accepted separately with `acceptKeywords`. */
+export const APPLY_FIELDS: AiField[] = ["brand", "product_type", "subcategory", "style", "color", "pattern", "size", "material", "condition", "defects", "possible_product"];
 export const CONDITIONS = ["new_with_tags", "new_without_tags", "like_new", "good", "fair", "poor", "for_parts"] as const;
 
 const AI_MIMES: Record<string, string> = { jpg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif" };
 const AI_MAX_BYTES = 3_600_000; // the AI service takes images up to about 5 MB once encoded
 
 /** Read the pictures to send for identification: the small AI copy when there is one, else the original if it is a size and type AI accepts. */
-export async function loadAiImages(photos: { storage_path: string }[], read: (p: string) => Promise<Buffer> = getFile): Promise<{ images: { data: Buffer; mime: string }[]; skipped: number }> {
+export async function loadAiImages(photos: { storage_path: string; display_path?: string | null }[], read: (p: string) => Promise<Buffer> = getFile): Promise<{ images: { data: Buffer; mime: string }[]; skipped: number }> {
   const images: { data: Buffer; mime: string }[] = [];
   let skipped = 0;
   for (const p of photos.slice(0, 8)) {
     let got: { data: Buffer; mime: string } | null = null;
     try { got = { data: await read(aiCopyPath(p.storage_path)), mime: "image/jpeg" }; } catch { /* no small copy */ }
+    // a HEIC original can't be sent to AI, but its JPEG display copy can
+    if (!got && p.display_path) { try { const data = await read(p.display_path); if (data.byteLength <= AI_MAX_BYTES) got = { data, mime: "image/jpeg" }; } catch { /* no display copy file */ } }
     if (!got) {
       const mime = AI_MIMES[p.storage_path.split(".").pop()?.toLowerCase() ?? ""];
       if (mime) { try { const data = await read(p.storage_path); if (data.byteLength <= AI_MAX_BYTES) got = { data, mime }; } catch { /* unreadable */ } }
@@ -256,26 +361,26 @@ export async function applySuggestion(tx: Tx, a: { suggestionId: string; accept:
   if (val("defects")) { await tx`update items set defects = ${val("defects")} where id = ${item.id}`; applied.push("defects"); }
 
   // product
-  const productFields = (["brand", "product_type", "material", "possible_product"] as AiField[]).filter((f) => val(f));
+  const productFields = (["brand", "product_type", "subcategory", "material", "possible_product"] as AiField[]).filter((f) => val(f));
   const variantFields = (["size", "color", "pattern", "style"] as AiField[]).filter((f) => val(f));
   let productId = item.product_id;
   if (!productId && (productFields.length || variantFields.length)) {
     const name = val("possible_product") || [val("brand"), val("product_type")].filter(Boolean).join(" ") || item.quick_name || "Unidentified item";
     productId = (await tx<{ id: string }[]>`
-      insert into products (name, brand, category, material) values (${name}, ${val("brand") || null}, ${val("product_type") || null}, ${val("material") || null}) returning id`)[0].id;
+      insert into products (name, brand, category, subcategory, material) values (${name}, ${val("brand") || null}, ${val("product_type") || null}, ${val("subcategory") || null}, ${val("material") || null}) returning id`)[0].id;
     await tx`update items set product_id = ${productId} where id = ${item.id}`;
     applied.push(...productFields);
   } else if (productId && productFields.length) {
-    const p = (await tx<{ brand: string | null; category: string | null; material: string | null; others: number }[]>`
-      select brand, category, material, (select count(*)::int from items where product_id = ${productId} and id <> ${item.id}) as others from products where id = ${productId} for update`)[0];
+    const p = (await tx<{ brand: string | null; category: string | null; subcategory: string | null; material: string | null; others: number }[]>`
+      select brand, category, subcategory, material, (select count(*)::int from items where product_id = ${productId} and id <> ${item.id}) as others from products where id = ${productId} for update`)[0];
     const set = (f: AiField, cur: string | null) => {
       if (!val(f)) return cur;
       if (cur && p.others > 0 && cur.toLowerCase() !== val(f).toLowerCase()) { kept.push(f); return cur; }
       applied.push(f); return val(f);
     };
-    const brand = set("brand", p.brand), category = set("product_type", p.category), material = set("material", p.material);
+    const brand = set("brand", p.brand), category = set("product_type", p.category), subcategory = set("subcategory", p.subcategory), material = set("material", p.material);
     if (val("possible_product")) kept.push("possible_product"); // an existing product keeps its name
-    await tx`update products set brand = ${brand}, category = ${category}, material = ${material} where id = ${productId}`;
+    await tx`update products set brand = ${brand}, category = ${category}, subcategory = ${subcategory}, material = ${material} where id = ${productId}`;
   }
 
   // variant: choose the matching size/color row for this product, or make it. Other items are never changed.
@@ -302,4 +407,103 @@ export async function applySuggestion(tx: Tx, a: { suggestionId: string; accept:
 export async function rejectSuggestion(tx: Tx, suggestionId: string, userId?: string | null): Promise<void> {
   const r = await tx`update ai_suggestions set status = 'rejected', reviewed_by = ${userId ?? null}, reviewed_at = now() where id = ${suggestionId} and status = 'pending'`;
   if (!r.count) throw new UserError("That suggestion was already reviewed.");
+}
+
+// ---------- search words ----------
+
+/** Tidy a list of search words: trimmed, lower case, no repeats, at most 20, each at most 40 characters. */
+export function cleanKeywords(words: unknown): string[] {
+  const list = Array.isArray(words) ? words : typeof words === "string" ? words.split(/[,\n]/) : [];
+  const out: string[] = [];
+  for (const w of list) {
+    const k = typeof w === "string" ? w.trim().toLowerCase().replace(/\s+/g, " ").slice(0, 40) : "";
+    if (k && !out.includes(k)) out.push(k);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+/**
+ * Save the search words a person accepted onto the item (`items.keywords`), so they are there when the listing is written.
+ * The words are the ones the person approved (they may have edited the AI's list). Words already on the item are kept.
+ * A low confidence list needs the "I checked this myself" tick, like every other field.
+ */
+export async function acceptKeywords(tx: Tx, a: { suggestionId: string; keywords: string[] | string; confirmedLow?: boolean; userId?: string | null }): Promise<string[]> {
+  const s = (await tx<SuggestionRow[]>`select id, item_id, status, model, suggestion, created_at from ai_suggestions where id = ${a.suggestionId} and kind = 'identify' for update`)[0];
+  if (!s) throw new UserError("That suggestion wasn't found.");
+  if (s.status === "rejected") throw new UserError("That suggestion was dismissed. Ask for a new one.");
+  const words = cleanKeywords(a.keywords);
+  if (!words.length) throw new UserError("Add at least one search word.");
+  if ((s.suggestion.keywords?.confidence ?? "low") === "low" && !a.confirmedLow) throw new UserError(`"Search words" is a low confidence guess. Tick "I checked this myself" before accepting it.`);
+  const cur = (await tx<{ keywords: string[] }[]>`select keywords from items where id = ${s.item_id} for update`)[0];
+  if (!cur) throw new UserError("That item wasn't found.");
+  const merged = cleanKeywords([...(cur.keywords ?? []), ...words]);
+  const r = await tx`update items set keywords = ${merged} where id = ${s.item_id}`;
+  if (!r.count) throw new UserError("Your account can't change this item.");
+  await tx`update ai_suggestions set reviewed_by = ${a.userId ?? null}, reviewed_at = now(), suggestion = ${tx.json({ ...s.suggestion, _accepted: { ...(s.suggestion._accepted ?? {}), keywords: words.join(", ") } } as never)} where id = ${s.id}`;
+  return merged;
+}
+
+/** Search words typed by hand (no AI involved). Replaces the item's list. */
+export async function setItemKeywords(tx: Tx, itemId: string, keywords: string[] | string): Promise<string[]> {
+  const words = cleanKeywords(keywords);
+  const r = await tx`update items set keywords = ${words} where id = ${itemId}`;
+  if (!r.count) throw new UserError("Your account can't change this item.");
+  return words;
+}
+
+// ---------- the same details for identical items ----------
+
+export type IdenticalItem = { id: string; item_code: string; quick_name: string | null; location_code: string | null; reason: "same_name" | "same_product" };
+
+/**
+ * Other items that look like the same thing as this one and are still missing what this one now has:
+ * - items with no product yet whose quick name matches this item's quick name (or its product's name), and
+ * - items already on the same product that have no size/color chosen yet.
+ * Only items still on hand are offered. This is a list to show a person; nothing is changed here.
+ */
+export async function identicalCandidates(tx: Tx, itemId: string, limit = 200): Promise<{ source: { id: string; product_id: string | null; variant_id: string | null; product_name: string | null }; items: IdenticalItem[] }> {
+  const src = (await tx<{ id: string; product_id: string | null; variant_id: string | null; quick_name: string | null; product_name: string | null }[]>`
+    select i.id, i.product_id, i.variant_id, i.quick_name, p.name as product_name from items i left join products p on p.id = i.product_id where i.id = ${itemId}`)[0];
+  if (!src) throw new UserError("That item wasn't found.");
+  if (!src.product_id) return { source: src, items: [] };
+  const names = [src.quick_name, src.product_name].map((n) => (n ?? "").trim().toLowerCase()).filter(Boolean);
+  const items = await tx<IdenticalItem[]>`
+    select i.id, i.item_code, i.quick_name, l.code as location_code,
+           case when i.product_id is null then 'same_name' else 'same_product' end as reason
+    from items i left join locations l on l.id = i.location_id
+    where i.id <> ${src.id} and i.status in ('in_stock','processing','returned')
+      and ((i.product_id is null and ${names.length > 0} and lower(btrim(coalesce(i.quick_name, ''))) = any(${names}::text[]))
+        or (i.product_id = ${src.product_id} and i.variant_id is null and ${src.variant_id !== null}))
+    order by i.item_seq limit ${limit}`;
+  return { source: src, items };
+}
+
+/**
+ * Give other identical items the product details one item already has, after a person says so.
+ * Only product-level facts travel: the product itself (brand, category, material, name) and, when `sameSizeAndColor`
+ * is ticked, the size/color choice. Condition, flaws, measurements, notes and photos are about one physical item and are never copied.
+ * Nothing confirmed is overwritten: an item that already has a different product, or already has a size/color, is skipped and reported.
+ */
+export async function applyToIdentical(tx: Tx, a: { sourceItemId: string; targetItemIds: string[]; sameSizeAndColor?: boolean; copyKeywords?: boolean }): Promise<{ updated: string[]; skipped: { item_code: string; why: string }[] }> {
+  const src = (await tx<{ id: string; product_id: string | null; variant_id: string | null; keywords: string[] }[]>`select id, product_id, variant_id, keywords from items where id = ${a.sourceItemId}`)[0];
+  if (!src) throw new UserError("That item wasn't found.");
+  if (!src.product_id) throw new UserError("Accept this item's brand or type first, so there is something to share.");
+  const ids = [...new Set(a.targetItemIds)].filter((id) => /^[0-9a-f-]{36}$/i.test(id) && id !== src.id).slice(0, 500);
+  if (!ids.length) throw new UserError("Choose at least one other item.");
+  const targets = await tx<{ id: string; item_code: string; product_id: string | null; variant_id: string | null; keywords: string[] }[]>`
+    select id, item_code, product_id, variant_id, keywords from items where id in ${tx(ids)} order by item_seq for update`;
+  if (!targets.length) throw new UserError("Those items couldn't be changed. They may not exist, or your account can't edit items.");
+  const updated: string[] = [], skipped: { item_code: string; why: string }[] = [];
+  for (const t of targets) {
+    if (t.product_id && t.product_id !== src.product_id) { skipped.push({ item_code: t.item_code, why: "already has a different product" }); continue; }
+    const variant = a.sameSizeAndColor && src.variant_id && !t.variant_id ? src.variant_id : t.variant_id;
+    const keywords = a.copyKeywords && !(t.keywords ?? []).length ? src.keywords ?? [] : t.keywords ?? [];
+    const changed = t.product_id !== src.product_id || variant !== t.variant_id || keywords.length !== (t.keywords ?? []).length;
+    if (!changed) { skipped.push({ item_code: t.item_code, why: a.sameSizeAndColor && t.variant_id && t.variant_id !== src.variant_id ? "already has its own size or color" : "already has these details" }); continue; }
+    const r = await tx`update items set product_id = ${src.product_id}, variant_id = ${variant}, keywords = ${keywords} where id = ${t.id}`;
+    if (!r.count) throw new UserError("Your account can't change these items.");
+    updated.push(t.item_code);
+  }
+  return { updated, skipped };
 }

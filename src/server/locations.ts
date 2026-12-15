@@ -10,6 +10,25 @@ export type Loc = {
   parent_id: string | null; capacity: number | null; sort: number; count: number;
 };
 
+// ---------- shelf order ----------
+// Shelf and bin codes sort the way a person reads them: A-2 before A-10, A-01-02 before A-01-10.
+// In SQL use `order by ${binOrder(tx, "l.code")}` (or write `app.natural_key(code) collate "C"` directly; the
+// function is defined in migration 0230). In the browser use `naturalCompare`.
+
+/** The same key the database function app.natural_key() makes: upper case, every run of digits padded to ten places. */
+export function naturalKey(code: string | null | undefined): string {
+  return (code ?? "").toUpperCase().replace(/\d+/g, (d) => (d.length >= 10 ? d : d.padStart(10, "0")));
+}
+/** Compare two shelf or bin codes in shelf order. Plain character order, like collate "C" in the database. */
+export function naturalCompare(a: string | null | undefined, b: string | null | undefined): number {
+  const x = naturalKey(a), y = naturalKey(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+/** An ORDER BY piece that sorts by a shelf or bin code column in shelf order. Other modules can use this for pick lists. */
+export function binOrder(tx: Tx, column = "code") {
+  return tx`app.natural_key(${tx(column)}) collate "C"`;
+}
+
 /** Statuses where the item is physically sitting in the building. Sold items wait on the shelf until they ship. */
 export const PRESENT = ["in_stock", "processing", "listed", "reserved", "sold", "returned"] as const;
 
@@ -119,11 +138,47 @@ export type Overview = {
   totals: { capacity: number; occupied: number; available: number; spotsWithoutLimit: number; shelved: number; unshelved: number; processing: number; awaiting: number; missing: number };
 };
 
+export type CapacityTotals = { capacity: number; occupied: number; available: number; spotsWithoutLimit: number };
+type CapLoc = Pick<Loc, "id" | "parent_id" | "capacity" | "count" | "kind">;
+
+/**
+ * Add up space without counting anything twice. A limit counts at the most specific level that has one:
+ * when a shelf has a limit and its bins have limits too, the bins' limits are used and the shelf's is ignored.
+ * "Occupied" is items sitting in the spots whose limit counts, so the two numbers always describe the same places.
+ */
+export function capacityTotals(locations: CapLoc[]): CapacityTotals {
+  const byId = new Map(locations.map((l) => [l.id, l]));
+  // does anything underneath this spot carry a limit?
+  const limitBelow = new Set<string>();
+  for (const l of locations) {
+    if (l.capacity === null) continue;
+    let p = l.parent_id ? byId.get(l.parent_id) : undefined;
+    for (let hops = 0; p && hops < 12; hops++) { limitBelow.add(p.id); p = p.parent_id ? byId.get(p.parent_id) : undefined; }
+  }
+  let capacity = 0, occupied = 0, available = 0, spotsWithoutLimit = 0;
+  for (const l of locations) {
+    if (l.capacity !== null && !limitBelow.has(l.id)) { capacity += l.capacity; occupied += l.count; available += Math.max(0, l.capacity - l.count); continue; }
+    // no limit that counts here: it holds items (or is a bin or hanging section) with nothing saying how many fit
+    if (l.capacity === null ? (l.count > 0 || ["bin", "hanging"].includes(l.kind)) : l.count > 0) spotsWithoutLimit++;
+  }
+  return { capacity, occupied, available, spotsWithoutLimit };
+}
+
+/** Space for one spot and everything inside it, by the same rule. Used on a shelf's own page so it reflects its bins too. */
+export function capacityUnder(locations: CapLoc[], rootId: string): CapacityTotals & { count: number } {
+  const kids = new Map<string, CapLoc[]>();
+  for (const l of locations) if (l.parent_id) kids.set(l.parent_id, [...(kids.get(l.parent_id) ?? []), l]);
+  const inside: CapLoc[] = [];
+  const walk = (id: string, depth: number) => { const me = locations.find((l) => l.id === id); if (!me || depth > 12) return; inside.push(me); for (const k of kids.get(id) ?? []) walk(k.id, depth + 1); };
+  walk(rootId, 0);
+  return { ...capacityTotals(inside), count: inside.reduce((s, l) => s + l.count, 0) };
+}
+
 export async function storageOverview(tx: Tx): Promise<Overview> {
   const locations = await tx<Loc[]>`
     select l.id, l.code, l.name, l.kind, l.station_type, l.parent_id, l.capacity, l.sort,
            (select count(*)::int from items i where i.location_id = l.id and i.status in ${tx(PRESENT as unknown as string[])}) as count
-    from locations l where not l.archived order by l.code`;
+    from locations l where not l.archived order by ${binOrder(tx, "l.code")}`;
   const t = (await tx<{ shelved: number; unshelved: number; processing: number; awaiting: number; missing: number }[]>`
     select count(*) filter (where status in ${tx(PRESENT as unknown as string[])} and location_id is not null)::int as shelved,
            count(*) filter (where status in ${tx(PRESENT as unknown as string[])} and location_id is null)::int as unshelved,
@@ -131,12 +186,7 @@ export async function storageOverview(tx: Tx): Promise<Overview> {
            count(*) filter (where status = 'sold')::int as awaiting,
            count(*) filter (where status = 'missing')::int as missing
     from items`)[0];
-  let capacity = 0, occupied = 0, available = 0, spotsWithoutLimit = 0;
-  for (const l of locations) {
-    if (l.capacity === null) { if (l.count > 0 || ["bin", "hanging"].includes(l.kind)) spotsWithoutLimit++; continue; }
-    capacity += l.capacity; occupied += l.count; available += Math.max(0, l.capacity - l.count);
-  }
-  return { locations, totals: { capacity, occupied, available, spotsWithoutLimit, ...t } };
+  return { locations, totals: { ...capacityTotals(locations), ...t } };
 }
 
 export type MapUnit = { unit: Loc; rows: { shelf: Loc; spots: Loc[] }[]; count: number; capacity: number | null };
@@ -146,7 +196,7 @@ export type StorageMap = { units: MapUnit[]; racks: { rack: Loc; spots: Loc[]; c
 export function buildMap(locations: Loc[]): StorageMap {
   const kids = new Map<string, Loc[]>();
   for (const l of locations) if (l.parent_id) kids.set(l.parent_id, [...(kids.get(l.parent_id) ?? []), l]);
-  const bySort = (a: Loc, b: Loc) => a.sort - b.sort || a.code.localeCompare(b.code);
+  const bySort = (a: Loc, b: Loc) => a.sort - b.sort || naturalCompare(a.code, b.code);
   const used = new Set<string>();
   const units: MapUnit[] = locations.filter((l) => l.kind === "unit").map((unit) => {
     used.add(unit.id);
@@ -158,7 +208,10 @@ export function buildMap(locations: Loc[]): StorageMap {
       bins.forEach((b) => used.add(b.id));
       const spots = bins.length ? bins : [shelf];
       count += shelf.count + bins.reduce((s, b) => s + b.count, 0);
-      for (const s of spots) if (s.capacity !== null) { capTotal += s.capacity; anyCap = true; }
+      // most specific level wins: bins with limits replace the shelf's own limit, and a shelf with a limit but unlimited bins still counts
+      const binCap = bins.filter((b) => b.capacity !== null);
+      if (binCap.length) { capTotal += binCap.reduce((s, b) => s + b.capacity!, 0); anyCap = true; }
+      else if (shelf.capacity !== null) { capTotal += shelf.capacity; anyCap = true; }
       return { shelf, spots };
     });
     return { unit, rows: rows.reverse(), count, capacity: anyCap ? capTotal : null };
@@ -209,7 +262,16 @@ export async function locationDetail(tx: Tx, rawCode: string) {
   const children = await tx<Loc[]>`
     select l.id, l.code, l.name, l.kind, l.station_type, l.parent_id, l.capacity, l.sort,
            (select count(*)::int from items i where i.location_id = l.id and i.status in ${tx(PRESENT as unknown as string[])}) as count
-    from locations l where l.parent_id = ${loc.id} and not l.archived order by l.sort, l.code`;
+    from locations l where l.parent_id = ${loc.id} and not l.archived order by l.sort, ${binOrder(tx, "l.code")}`;
+  // this spot and everything inside it, so a shelf's page counts what is in its bins as well
+  const tree = await tx<CapLoc[]>`
+    with recursive t as (
+      select id, parent_id, capacity, kind, 0 as depth from locations where id = ${loc.id}
+      union all select l.id, l.parent_id, l.capacity, l.kind, t.depth + 1 from locations l join t on l.parent_id = t.id where not l.archived and t.depth < 12)
+    select t.id, t.parent_id, t.capacity, t.kind,
+           (select count(*)::int from items i where i.location_id = t.id and i.status in ${tx(PRESENT as unknown as string[])}) as count
+    from t`;
+  const rollup = capacityUnder([...tree], loc.id);
   const movements = await tx<Movement[]>`
     select i.item_code, coalesce(p.name, i.quick_name, 'Unidentified item') as display_name, f.code as from_code, t.code as to_code, m.reason, m.moved_at,
            (select nullif(display_name, '') from profiles pr where pr.user_id = m.moved_by) as moved_by_name
@@ -218,9 +280,9 @@ export async function locationDetail(tx: Tx, rawCode: string) {
     where m.from_location_id = ${loc.id} or m.to_location_id = ${loc.id}
     order by m.moved_at desc, m.id desc limit 25`;
   const lastAudit = (await tx<{ finished_at: Date | null; expected: number | null; found: number | null; missing: number | null; unexpected: number | null }[]>`
-    select finished_at, expected, found, missing, unexpected from inventory_audits where location_id = ${loc.id} and finished_at is not null order by finished_at desc limit 1`)[0] ?? null;
+    select finished_at, expected, found, missing, unexpected from inventory_audits where location_id = ${loc.id} and finished_at is not null and expected is not null order by finished_at desc limit 1`)[0] ?? null;
   const present = items.filter((i) => i.status !== "missing");
-  return { loc, items: present, missingHere: items.filter((i) => i.status === "missing"), children, movements, lastAudit };
+  return { loc, items: present, missingHere: items.filter((i) => i.status === "missing"), children, movements, lastAudit, rollup };
 }
 
 export async function updateLocation(tx: Tx, id: string, a: { name: string | null; capacity: number | null }) {
@@ -304,11 +366,64 @@ export async function auditExpected(tx: Tx, locationId: string): Promise<AuditIt
     where location_id = ${locationId} and status in ${tx(PRESENT as unknown as string[])} order by item_seq`;
 }
 
+// A count in progress is kept in the database (an inventory_audits row with no finish time and
+// detail = { status: "draft", scanned: [...] }), so it survives a reload, a closed tab or a switch to another device.
+
+export type AuditDraft = { auditId: string; location: { id: string; code: string; name: string | null }; scanned: string[]; startedAt: Date };
+const DRAFT_MAX = 5000;
+const cleanScans = (scanned: string[]) => [...new Set(scanned.map((s) => String(s ?? "").trim().slice(0, 80)).filter(Boolean))].slice(0, DRAFT_MAX);
+
+/** Start counting a spot, or pick up this person's unfinished count of it. */
+export async function startAuditDraft(tx: Tx, locationId: string, userId: string): Promise<AuditDraft> {
+  const loc = (await tx<{ id: string; code: string; name: string | null }[]>`select id, code, name from locations where id = ${locationId} and not archived`)[0];
+  if (!loc) throw new UserError("That shelf or bin wasn't found.");
+  const open = (await tx<{ id: string; started_at: Date; detail: { scanned?: string[] } }[]>`
+    select id, started_at, detail from inventory_audits
+    where location_id = ${loc.id} and started_by = ${userId} and finished_at is null and detail ->> 'status' = 'draft'
+    order by started_at desc limit 1`)[0];
+  if (open) return { auditId: open.id, location: loc, scanned: cleanScans(open.detail?.scanned ?? []), startedAt: open.started_at };
+  const made = (await tx<{ id: string; started_at: Date }[]>`
+    insert into inventory_audits (location_id, started_by, detail) values (${loc.id}, ${userId}, ${tx.json({ status: "draft", scanned: [] })})
+    returning id, started_at`)[0];
+  if (!made) throw new UserError("Your account can't count shelves or bins.");
+  return { auditId: made.id, location: loc, scanned: [], startedAt: made.started_at };
+}
+
+/** Save what has been scanned so far. Called after every scan; cheap and safe to repeat. */
+export async function saveAuditDraft(tx: Tx, auditId: string, userId: string, scanned: string[]): Promise<number> {
+  const list = cleanScans(scanned);
+  const r = await tx`
+    update inventory_audits set detail = ${tx.json({ status: "draft", scanned: list })}
+    where id = ${auditId} and started_by = ${userId} and finished_at is null and detail ->> 'status' = 'draft'`;
+  if (!r.count) throw new UserError("That count was already finished or belongs to someone else. Start it again from the bin.");
+  return list.length;
+}
+
+/** This person's most recent unfinished count, if any, so the count screen can offer to carry on. */
+export async function openAuditDraft(tx: Tx, userId: string, locationCode?: string | null): Promise<AuditDraft | null> {
+  const code = locationCode?.trim().toUpperCase() || null;
+  const r = (await tx<{ id: string; started_at: Date; detail: { scanned?: string[] }; loc_id: string; code: string; name: string | null }[]>`
+    select a.id, a.started_at, a.detail, l.id as loc_id, l.code, l.name
+    from inventory_audits a join locations l on l.id = a.location_id
+    where a.started_by = ${userId} and a.finished_at is null and a.detail ->> 'status' = 'draft' and not l.archived
+      ${code ? tx`and upper(l.code) = ${code}` : tx``}
+    order by a.started_at desc limit 1`)[0];
+  return r ? { auditId: r.id, location: { id: r.loc_id, code: r.code, name: r.name }, scanned: cleanScans(r.detail?.scanned ?? []), startedAt: r.started_at } : null;
+}
+
+/** Give up on an unfinished count. The row is kept, marked abandoned, so the history shows it was started. */
+export async function discardAuditDraft(tx: Tx, auditId: string, userId: string): Promise<void> {
+  await tx`
+    update inventory_audits set finished_at = now(), detail = detail || ${tx.json({ status: "abandoned" })}
+    where id = ${auditId} and started_by = ${userId} and finished_at is null and detail ->> 'status' = 'draft'`;
+}
+
 /**
  * Finish a count: compare what was scanned with what should be there and save the result.
  * Nothing is marked missing or moved here; the person decides that on the result screen.
+ * With `auditId`, the saved draft of this count becomes the finished record.
  */
-export async function saveAudit(tx: Tx, a: { locationId: string; scanned: string[]; userId?: string | null; startedAt?: Date | null }): Promise<AuditResult> {
+export async function saveAudit(tx: Tx, a: { locationId: string; scanned: string[]; userId?: string | null; startedAt?: Date | null; auditId?: string | null }): Promise<AuditResult> {
   const loc = (await tx<{ id: string; code: string }[]>`select id, code from locations where id = ${a.locationId}`)[0];
   if (!loc) throw new UserError("That shelf or bin wasn't found.");
   const codes: string[] = [], unknown: string[] = [];
@@ -335,8 +450,15 @@ export async function saveAudit(tx: Tx, a: { locationId: string; scanned: string
   const seen = [...found, ...extra].map((r) => r.id);
   if (seen.length) await tx`update items set last_audited_at = now() where id in ${tx(seen)}`;
   const slim = (xs: AuditItem[]) => xs.map((x) => x.item_code);
-  const detail = { found: slim(found), missing: slim(missing), unexpected: slim(unexpected), recovered: slim(recovered), unknown };
-  const audit = (await tx<{ id: string }[]>`
+  const detail = { status: "finished", found: slim(found), missing: slim(missing), unexpected: slim(unexpected), recovered: slim(recovered), unknown };
+  let audit: { id: string } | undefined;
+  if (a.auditId) {
+    audit = (await tx<{ id: string }[]>`
+      update inventory_audits set finished_at = now(), expected = ${expected.length}, found = ${found.length + recovered.length}, missing = ${missing.length},
+                                  unexpected = ${unexpected.length}, detail = ${tx.json(detail)}
+      where id = ${a.auditId} and location_id = ${loc.id} and finished_at is null returning id`)[0];
+  }
+  audit ??= (await tx<{ id: string }[]>`
     insert into inventory_audits (location_id, started_by, started_at, finished_at, expected, found, missing, unexpected, detail)
     values (${loc.id}, ${a.userId ?? null}, ${a.startedAt ?? new Date()}, now(), ${expected.length}, ${found.length + recovered.length}, ${missing.length}, ${unexpected.length}, ${tx.json(detail)})
     returning id`)[0];
@@ -345,21 +467,12 @@ export async function saveAudit(tx: Tx, a: { locationId: string; scanned: string
 
 /** Mark items missing after a count. Each gets a to-do and a heads-up so someone looks for it; nothing is deleted. */
 export async function markMissing(tx: Tx, itemIds: string[], opts: { locationCode?: string | null } = {}): Promise<number> {
-  if (!itemIds.length) return 0;
-  const rows = await tx<{ id: string; item_code: string; status: string }[]>`
-    update items set status = 'missing' where id in ${tx(itemIds)} and status in ${tx(["in_stock", "processing", "listed", "reserved", "returned", "sold"])}
-    returning id, item_code, (select o.status from items o where o.id = items.id) as status`;
-  for (const r of rows) {
-    const where = opts.locationCode ? ` It was last recorded in ${opts.locationCode}.` : "";
-    const sold = r.status === "sold";
-    await tx`insert into tasks (kind, title, detail, urgency, item_id)
-             select 'missing_item', ${`Find ${r.item_code}`}, ${`It wasn't there during a shelf count.${where}${sold ? " It is sold and waiting to ship." : ""}`}, ${sold ? "urgent" : "normal"}, ${r.id}
-             where not exists (select 1 from tasks where kind = 'missing_item' and status = 'open' and item_id = ${r.id})`;
-    await tx`insert into notifications (kind, title, body, link, dedupe_key)
-             values ('missing_inventory', ${`${r.item_code} is missing`}, ${`It wasn't found during a shelf count.${where}`}, ${`/inventory/${r.item_code}`}, ${`missing:${r.id}:${new Date().toISOString().slice(0, 10)}`})
-             on conflict (dedupe_key) do nothing`;
-  }
-  return rows.length;
+  const ids = [...new Set(itemIds)].filter((id) => /^[0-9a-f-]{36}$/i.test(id)).slice(0, 2000);
+  if (!ids.length) return 0;
+  // app.report_missing (migration 0230) does the whole job for one item and is open to every floor role, including
+  // people who pick, pack and photograph. It changes nothing except that item, its "find it" to-do and one heads-up.
+  const rows = await tx<{ ok: boolean }[]>`select app.report_missing(x, ${opts.locationCode ?? null}) as ok from unnest(${ids}::uuid[]) as x`;
+  return rows.filter((r) => r.ok).length;
 }
 
 /** Items that turned up in a spot they weren't recorded in: record them here. */
@@ -372,12 +485,12 @@ export async function moveHere(tx: Tx, itemIds: string[], locationId: string): P
 export async function recentAudits(tx: Tx, limit = 8) {
   return tx<{ id: string; code: string | null; finished_at: Date | null; expected: number | null; found: number | null; missing: number | null; unexpected: number | null }[]>`
     select a.id, l.code, a.finished_at, a.expected, a.found, a.missing, a.unexpected
-    from inventory_audits a left join locations l on l.id = a.location_id where a.finished_at is not null order by a.finished_at desc limit ${limit}`;
+    from inventory_audits a left join locations l on l.id = a.location_id where a.finished_at is not null and a.expected is not null order by a.finished_at desc limit ${limit}`;
 }
 
 /** Spots to pick from in menus: anything that can hold items. */
 export async function holdingSpots(tx: Tx) {
-  return tx<{ id: string; code: string; name: string | null; kind: string }[]>`select id, code, name, kind from locations where not archived order by code`;
+  return tx<{ id: string; code: string; name: string | null; kind: string }[]>`select id, code, name, kind from locations where not archived order by ${binOrder(tx)}`;
 }
 
 /** The label-worthy spots inside a unit, rack or room (its bins, hanging sections and bare shelves), or the spot itself. */
@@ -387,7 +500,7 @@ export async function spotCodesUnder(tx: Tx, rawCode: string): Promise<string[]>
     with recursive tree as (
       select id, code, kind, 0 as depth from locations where upper(code) = ${code} and not archived
       union all select l.id, l.code, l.kind, t.depth + 1 from locations l join tree t on l.parent_id = t.id where not l.archived)
-    select t.code, t.kind, t.depth, (select count(*)::int from locations c where c.parent_id = t.id and not c.archived) as kids from tree t order by t.code`;
+    select t.code, t.kind, t.depth, (select count(*)::int from locations c where c.parent_id = t.id and not c.archived) as kids from tree t order by app.natural_key(t.code) collate "C"`;
   if (!rows.length) throw new UserError(`${code} isn't in the system yet.`);
   const leaves = rows.filter((r) => r.kids === 0).map((r) => r.code);
   return leaves.length ? leaves : [rows[0].code];

@@ -93,10 +93,12 @@ describe("dashboard metric formulas", () => {
     expect(trend.reduce((s, w) => s + w.sales, 0)).toBe(3);
     expect(trend.reduce((s, w) => s + w.added, 0)).toBe(10);
     expect(trend.reduce((s, w) => s + w.sold, 0)).toBe(2); // the returned one is back on hand
-    const last = dash.weekStart(now);
+    // wave 2: weeks are Monday to Monday in the business time zone (not the server's clock), so the same ranges are used here
+    const ranges = dash.weekRanges(now, 12);
+    expect(ranges[11].from.getTime()).toBe(dash.weekStart(now).getTime());
     for (let i = 0; i < 12; i++) {
-      const from = new Date(last); from.setDate(from.getDate() - 7 * (11 - i));
-      const to = new Date(from); to.setDate(to.getDate() + 7);
+      const { from, to } = ranges[i];
+      expect(trend[i].start).toBe(ranges[i].start);
       const s = await t.asUser(owner, (tx) => reports.summary(tx, { from, to }));
       expect(trend[i].revenueCents, `week ${i} revenue`).toBe(s.revenueCents);
       expect(trend[i].profitCents, `week ${i} profit`).toBe(s.contributionCents);
@@ -242,5 +244,108 @@ describe("work queue and sessions", () => {
     const st = await t.asUser(fulfill, (tx) => tasks.startSession(tx, { userId: fulfill, minutes: 15, canFin: false, now }));
     expect(st.entries).toBeGreaterThan(0);
     await expect(t.asUser(fulfill, (tx) => tasks.startSession(tx, { userId: fulfill, minutes: 2, canFin: false }))).rejects.toThrow(/between 5 minutes/);
+  });
+});
+
+// Wave 2: no number on Home or Work may be the size of a page. Everything here is added on top of whatever the tests above left,
+// so each expectation is the difference the new rows must make.
+describe("totals cover the whole pile, whatever a page shows", () => {
+  it("lets the owner set her own minutes, and blank goes back to the default", async () => {
+    await expect(t.asUser(owner, (tx) => tasks.saveMinutes(tx, { photo: "0" }))).rejects.toThrow(/between 1 and 240/);
+    await expect(t.asUser(owner, (tx) => tasks.saveMinutes(tx, { photo: "2.5" }))).rejects.toThrow(/whole number/);
+    expect((await t.asUser(owner, (tx) => tasks.saveMinutes(tx, { photo: "9", shelve: "" }))).photo).toBe(9);
+    expect((await t.asUser(owner, (tx) => tasks.getMinutes(tx))).shelve).toBe(tasks.DEFAULT_MINUTES.shelve);
+    await expect(t.asUser(assistant, (tx) => tasks.saveMinutes(tx, { photo: "3" }))).rejects.toThrow(/owner/i); // settings belong to the owner and partners
+    expect(await t.asUser(owner, (tx) => tasks.saveMinutes(tx, {}))).toEqual(tasks.DEFAULT_MINUTES);
+  });
+
+  it("queue counts, minutes and entry totals include every row, while the list shows at most 40 per kind", async () => {
+    const q0 = await t.asUser(owner, (tx) => tasks.buildQueue(tx, { canFin: true, now }));
+    await t.asUser(owner, async (tx) => {
+      await core.createItems(tx, { count: 130, quickName: "Bulk tee", userId: owner }); // no shelf, no photo, no product, cost unknown
+      await tx`insert into tasks(kind, title) select 'custom', 'Reminder ' || g from generate_series(1, 55) g`;
+    });
+    const q1 = await t.asUser(owner, (tx) => tasks.buildQueue(tx, { canFin: true, now }));
+    // counts: +130 photos, +130 to shelve, +130 costs, +55 to-dos
+    expect(q1.counts.photos - q0.counts.photos).toBe(130);
+    expect(q1.counts.shelve - q0.counts.shelve).toBe(130);
+    expect(q1.counts.costs - q0.counts.costs).toBe(130);
+    expect(q1.counts.other - q0.counts.other).toBe(55);
+    // minutes at the default rates: 130 x 4 (photo) + 130 x 1 (shelve) + 130 x 2 (cost) + 55 x 5 (to-do) = 520 + 130 + 260 + 275 = 1185
+    expect(q1.totalMinutes - q0.totalMinutes).toBe(1185);
+    expect(q1.minutesByCategory.photos - q0.minutesByCategory.photos).toBe(520);
+    // the list itself is capped per kind and says so through shownEntries / totalEntries
+    for (const c of ["photos", "other"] as const) expect(q1.entries.filter((e) => e.category === c).length).toBe(40);
+    expect(q1.entries.filter((e) => e.category === "shelve").reduce((s, e) => s + e.units, 0)).toBe(40); // 40 items in batches of 10
+    const batches = (n: number) => Math.ceil(n / 10);
+    expect(q1.totalEntries - q0.totalEntries).toBe(130 + 55 + (batches(q1.counts.shelve) - batches(q0.counts.shelve)) + (batches(q1.counts.costs) - batches(q0.counts.costs)));
+    expect(q1.shownEntries).toBe(q1.entries.length);
+    expect(q1.shownEntries).toBeLessThan(q1.totalEntries);
+    // the old behavior summed only the listed entries; the full total must be larger than that
+    expect(q1.totalMinutes).toBeGreaterThan(q1.entries.reduce((s, e) => s + e.minutes, 0));
+    // a floor account gets the same counts minus the cost chores, and still no money
+    const qf = await t.asUser(assistant, (tx) => tasks.buildQueue(tx, { canFin: false, now }));
+    expect(qf.counts.photos).toBe(q1.counts.photos);
+    expect(qf.totalMinutes).toBe(q1.totalMinutes - q1.minutesByCategory.costs);
+  });
+
+  it("her own to-do list shows a page and the real total", async () => {
+    const total = await t.asUser(owner, (tx) => tasks.openTodosTotal(tx));
+    expect(total).toBeGreaterThanOrEqual(55);
+    expect((await t.asUser(owner, (tx) => tasks.openTodos(tx))).length).toBe(50);
+    expect((await t.asUser(owner, (tx) => tasks.openTodos(tx, 500))).length).toBe(total);
+  });
+
+  it("Home's unit counts and backlog see all of them too", async () => {
+    const h = await t.asUser(assistant, (tx) => dash.homeData(tx, { canFin: false, now }));
+    expect(h.where.noShelf).toBeGreaterThanOrEqual(130);
+    expect(h.backlog.now.noProduct).toBe(130);        // only the bulk tees have no product in this file
+    expect(h.backlog.now.backlogUnits).toBeGreaterThanOrEqual(130);
+    expect(h.counts.noPhotos).toBe(h.backlog.now.noPhotos); // Home and the work queue use one rule for "needs photos"
+    const q = await t.asUser(assistant, (tx) => tasks.buildQueue(tx, { canFin: false, now }));
+    expect(q.counts.photos).toBe(h.backlog.now.noPhotos);
+    expect(q.counts.shelve).toBe(h.backlog.now.noShelf);
+  });
+
+  it("a top-five list says how many groups it was cut from", async () => {
+    const b0 = await t.asUser(owner, (tx) => dash.breakdowns(tx));
+    await t.asUser(owner, async (tx) => {
+      for (let i = 1; i <= 7; i++) {
+        const p = (await tx`insert into products(name, brand, category) values (${`Tee ${i}`}, ${`Brand ${i}`}, ${`Cat ${i}`}) returning id`)[0].id;
+        const item = (await core.createItems(tx, { count: 1, productId: p, userId: owner }))[0];
+        await core.setItemCost(tx, item.id, 100, "verified", owner);
+        await core.recordSale(tx, { itemId: item.id, grossCents: 1000 * i, marketplaceFeeCents: 0, processingFeeCents: 0, soldAt: now, noOrder: true });
+      }
+    });
+    const b = await t.asUser(owner, (tx) => dash.breakdowns(tx));
+    expect(b.brand).toHaveLength(5);                              // the list is still five rows
+    expect(b.groups.brand - b0.groups.brand).toBe(7);             // and it knows there are seven more brands than before
+    expect(b.groups.category - b0.groups.category).toBe(7);
+    expect(b.allSales - b0.allSales).toBe(7);
+    expect(b.groups.brand).toBeGreaterThan(b.brand.length);
+    expect(b.brand.find((r) => r.label === "Brand 7")).toMatchObject({ sales: 1, profitCents: 6900 }); // 7000 - 100
+    expect(b.brand.some((r) => r.label === "Brand 1")).toBe(false);            // 900 of profit: real, but not in the top five
+  });
+
+  it("session history pages are stable and the totals cover every session", async () => {
+    const helper = await t.makeUser("photographer");
+    await t.asService(async (tx) => {
+      // 25 finished sessions, two of them started in the very same microsecond
+      await tx`insert into work_sessions(user_id, planned_minutes, started_at, ended_at, completed)
+               select ${helper}, 30, timestamptz '2026-01-01 12:00:00+00' + make_interval(mins => case when g = 25 then 24 else g end), timestamptz '2026-01-01 13:00:00+00' + make_interval(mins => g), 2
+               from generate_series(1, 25) g`;
+    });
+    const seen: string[] = [];
+    let before: string | null = null, pages = 0;
+    do {
+      const page: Awaited<ReturnType<typeof tasks.sessionHistory>> = await t.asUser(helper, (tx) => tasks.sessionHistory(tx, helper, 10, before));
+      expect(page.totals).toMatchObject({ sessions: 25, completed: 50 });
+      seen.push(...page.sessions.map((s) => s.id));
+      before = page.next; pages++;
+    } while (before && pages < 10);
+    expect(pages).toBe(3);                         // 10 + 10 + 5
+    expect(seen).toHaveLength(25);
+    expect(new Set(seen).size).toBe(25);           // nothing repeated, nothing skipped, even across the tie
+    expect((await t.asUser(helper, (tx) => tasks.sessionHistory(tx, helper, 10, "not a cursor"))).sessions).toHaveLength(10); // a bad cursor is ignored, never an error
   });
 });

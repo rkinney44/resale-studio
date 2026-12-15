@@ -246,9 +246,13 @@ describe("after the show", () => {
     expect(p.rows[1].priceDiffersCents).toBe(1500);
     expect((await showSales()).every((s) => s.fees_estimated)).toBe(true); // preview changed nothing
 
-    const r = await t.asUser(owner, (tx) => wn.commitSalesImport(tx, { text: report, showId, userId: owner }));
+    const r = await t.asUser(owner, (tx) => wn.commitSalesImport(tx, { text: report, showId, userId: owner, confirmed: true }));
     expect(r).toMatchObject({ created: 0, updated: 3, duplicates: 0, unmatched: 1, failed: 0 });
-    expect(r.priceDifferences).toEqual([{ row: 2, itemCode: items[2].item_code, recordedCents: 1500, fileCents: 1600 }]);
+    expect(r.priceDifferences).toEqual([{ row: 2, itemCode: items[2].item_code, recordedCents: 1500, fileCents: 1600, used: false }]);
+    // the difference is never applied silently: it waits in Needs review with a "Use Whatnot's number" action
+    const diff = (await t.asUser(owner, (tx) => wn.needsReview(tx, { fin: true }))).find((x) => x.kind === "price_difference")!;
+    expect(diff.actions).toContain("use_price");
+    expect(diff.detail).toMatch(/\$15\.00.*\$16\.00/);
     const after = await showSales();
     expect(after.length).toBe(3);
     expect(after.map((s) => s.id).sort()).toEqual(before.map((s) => s.id).sort()); // the same sales, not new ones
@@ -273,7 +277,7 @@ describe("after the show", () => {
     const before = await showSales();
     const p = await t.asUser(owner, (tx) => wn.previewSalesImport(tx, { text: report, showId }));
     expect(p.rows.map((r) => r.state)).toEqual(["duplicate", "duplicate", "duplicate", "unmatched"]);
-    const r = await t.asUser(owner, (tx) => wn.commitSalesImport(tx, { text: report, showId, userId: owner }));
+    const r = await t.asUser(owner, (tx) => wn.commitSalesImport(tx, { text: report, showId, userId: owner, confirmed: true }));
     expect(r).toMatchObject({ created: 0, updated: 0, duplicates: 3, unmatched: 1 });
     const strip = (rows: Record<string, unknown>[]) => rows.map((s) => ({ id: s.id, g: s.gross_cents, m: s.marketplace_fee_cents, p: s.processing_fee_cents, sh: s.shipping_cost_cents, o: s.order_id, e: s.external_ref, f: s.fees_estimated }));
     expect(strip(await showSales())).toEqual(strip(before));
@@ -296,8 +300,28 @@ describe("after the show", () => {
     // once the cost is known the show is final
     await t.asUser(owner, (tx) => core.setItemCost(tx, items[2].id, 600, "verified", owner));
     const final = await t.asUser(owner, (tx) => live.showProfit(tx, showId));
-    expect(final.provisional).toBe(false);
+    // still provisional: the price difference from the report is waiting in Needs review (see the next test)
+    expect(final.unknownCostSales).toBe(0); expect(final.provisional).toBe(true); expect(final.reasons.join(" ")).toMatch(/Needs review/);
     expect(final.profitCents).toBe(p.profitCents + (1500 - 133 - 76 - 600));
+  });
+
+  it("shows the reports' completeness and applies Whatnot's price only when she chooses it", async () => {
+    const p = await t.asUser(owner, (tx) => live.showProfit(tx, showId));
+    // the open price difference is a review item tied to one of the show's sales, so the show isn't complete yet
+    expect(p.completeness.status).toBe("incomplete");
+    expect(p.completeness.reasons.join(" ")).toMatch(/review list/);
+    const before = await t.asUser(owner, (tx) => tx`select gross_cents::int from sales where item_id = ${items[2].id} and status = 'completed'`);
+    expect(before[0].gross_cents).toBe(1500); // nothing changed by itself
+    const diff = (await t.asUser(owner, (tx) => wn.needsReview(tx, { fin: true }))).find((x) => x.kind === "price_difference")!;
+    await t.asUser(owner, (tx) => wn.useWhatnotPrice(tx, diff.exceptionId!, owner));
+    const after = await t.asUser(owner, (tx) => tx`select id, gross_cents::int from sales where item_id = ${items[2].id} and status = 'completed'`);
+    expect(after[0].gross_cents).toBe(1600);
+    const why = await t.asUser(owner, (tx) => tx`select reason from corrections where entity = 'sales' and entity_id = ${after[0].id}::text order by created_at desc limit 1`);
+    expect(why[0].reason).toMatch(/Used Whatnot's number/);
+    await expect(t.asUser(owner, (tx) => wn.useWhatnotPrice(tx, diff.exceptionId!, owner))).rejects.toThrow(/already taken care of/);
+    const done = await t.asUser(owner, (tx) => live.showProfit(tx, showId));
+    expect(done.completeness.status).toBe("verified");
+    expect(done.provisional).toBe(false);
   });
 
   it("closes out the show", async () => {

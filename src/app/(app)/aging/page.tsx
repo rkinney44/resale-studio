@@ -4,21 +4,27 @@ import { fmtCents } from "@/lib/money";
 import { fileUrls } from "@/lib/storage";
 import { Badge, Button, Card, CardTitle, EmptyState, LinkButton, Money, Notice, PageHeader, SectionTitle, Select, Thumb } from "@/components/ui";
 import { ConfirmButton } from "@/components/form";
-import { ACTIONS, actionLabel, agedItems, agingSummary, openProposals, planningShows } from "@/server/aging";
+import { ACTIONS, actionLabel, AGED_PAGE, agedItemsPage, agingSummary, openProposals, openProposalsTotal, planningShows, PROPOSAL_PAGE } from "@/server/aging";
 import { ActionForm } from "../_home/action-form";
 import { bulkAction, proposalAction } from "./actions";
 
 export const metadata = { title: "Move It Along" };
 
-export default async function AgingPage({ searchParams }: { searchParams: Promise<{ bucket?: string; show?: string }> }) {
+export default async function AgingPage({ searchParams }: { searchParams: Promise<{ bucket?: string; show?: string; after?: string; suggestions?: string }> }) {
   const ctx = await requireUser();
   const sp = await searchParams;
-  const { summary, items, proposals, shows } = await ctx.db(async (tx) => {
+  const allProposals = sp.suggestions === "all";
+  const { summary, page, proposals, proposalsTotal, shows } = await ctx.db(async (tx) => {
     const summary = await agingSummary(tx, ctx.canFin);
     const bucket = summary.find((b) => b.key === sp.bucket) ?? null;
-    return { summary, items: bucket ? await agedItems(tx, { bucket, limit: 200 }, ctx.canFin) : [], proposals: await openProposals(tx), shows: await planningShows(tx) };
+    return {
+      summary, page: bucket ? await agedItemsPage(tx, { bucket, limit: AGED_PAGE, after: sp.after }, ctx.canFin) : { items: [], total: 0, next: null },
+      proposals: await openProposals(tx, allProposals ? 500 : PROPOSAL_PAGE), proposalsTotal: await openProposalsTotal(tx), shows: await planningShows(tx),
+    };
   });
+  const items = page.items;
   const bucket = summary.find((b) => b.key === sp.bucket) ?? null;
+  const pageHref = (after?: string | null) => `/aging?bucket=${bucket?.key ?? ""}${sp.show ? `&show=${sp.show}` : ""}${after ? `&after=${after}` : ""}#items`;
   const total = summary.reduce((s, b) => s + b.count, 0);
   const thumbs = await fileUrls(items.map((i) => i.photo_path));
   const hint = bucket ? ACTIONS.find((a) => a.key === bucket.action)?.hint : null;
@@ -32,6 +38,7 @@ export default async function AgingPage({ searchParams }: { searchParams: Promis
       {proposals.length > 0 && (
         <section id="suggestions" className="mb-5 scroll-mt-4" aria-label="Price suggestions waiting for you">
           <h2 className="mb-2 font-display text-xl">Waiting for your yes or no</h2>
+          {proposalsTotal > proposals.length && <p className="mb-2 text-sm text-taupe-deep">Showing the newest {proposals.length} of {proposalsTotal.toLocaleString("en-US")}. <Link href="/aging?suggestions=all#suggestions" className="underline">Show more</Link></p>}
           <div className="space-y-2">
             {proposals.map((p) => (
               <Card key={p.id} className="p-4">
@@ -83,9 +90,12 @@ export default async function AgingPage({ searchParams }: { searchParams: Promis
         <section id="items" className="scroll-mt-4">
           <SectionTitle>{bucket.label}</SectionTitle>
           {hint && <div className="mb-3"><Notice tone="sage" title={`Idea: ${actionLabel(bucket.action)}`}>{hint}</Notice></div>}
-          {items.length === 0 ? <p className="text-charcoal-soft">Nothing in this range right now.</p> : (
+          {items.length === 0 ? <p className="text-charcoal-soft">{sp.after ? <>No more in this range. <Link href={pageHref()} className="underline">Back to the longest-waiting</Link></> : "Nothing in this range right now."}</p> : (
             <ActionForm action={bulkAction}>
-              <p className="mb-2 text-sm text-charcoal-soft">Tick the ones you want, then choose what to do at the bottom.{items.length === 200 ? " Showing the 200 that have waited longest." : ""}</p>
+              <p className="mb-2 text-sm text-charcoal-soft">
+                Tick the ones you want, then choose what to do at the bottom.{" "}
+                {page.total > items.length ? `Showing ${items.length} of the ${page.total.toLocaleString("en-US")} in this range, longest-waiting first. The buttons act on the ticked ones on this page.` : `All ${page.total.toLocaleString("en-US")} in this range.`}
+              </p>
               <ul className="space-y-2">
                 {items.map((it, i) => (
                   <li key={it.id}>
@@ -100,7 +110,7 @@ export default async function AgingPage({ searchParams }: { searchParams: Promis
                           <span className="text-charcoal-soft">price <Money cents={it.price_cents} unknown="not set" /></span>
                           {ctx.canFin && <span className="text-charcoal-soft">cost <Money cents={it.cost_cents} /></span>}
                           {it.has_active_listing && <Badge tone="sage">Live</Badge>}
-                          {it.status === "reserved" && <Badge>Reserved</Badge>}
+                          {it.status === "reserved" && <Badge>On hold</Badge>}
                           {it.return_ok && <Badge tone="blush">Can go back</Badge>}
                         </span>
                       </span>
@@ -108,6 +118,12 @@ export default async function AgingPage({ searchParams }: { searchParams: Promis
                   </li>
                 ))}
               </ul>
+              {(page.next || sp.after) && (
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  {sp.after && <Link href={pageHref()} className="text-sm underline">Back to the longest-waiting</Link>}
+                  {page.next && <Link href={pageHref(page.next)} className="inline-flex min-h-11 items-center rounded-full border border-taupe-soft bg-paper px-4 font-medium hover:bg-ivory-deep">Show the next {Math.min(AGED_PAGE, page.total - items.length)}</Link>}
+                </div>
+              )}
 
               <Card className="mt-4">
                 <CardTitle>With the ticked items</CardTitle>

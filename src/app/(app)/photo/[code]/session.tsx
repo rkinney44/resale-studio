@@ -4,38 +4,35 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight, Camera, Check, Star } from "lucide-react";
 import { Button, Card, LinkButton, Notice, Progress, SectionTitle } from "@/components/ui";
 import { cn } from "@/lib/cn";
-import { prepareUploads } from "@/lib/upload-client";
-import { deletePhoto, makeCover, orderPhotos, uploadPhoto } from "../actions";
+import { PendingWork, usePendingWork } from "@/components/offline/pending-work";
+import { PhotoView } from "@/components/offline/photo-view";
+import { QueueFullError, enqueuePhoto, getQueue, newKey, settled } from "@/lib/offline";
+import { displayCopyFromUrl } from "@/lib/offline/copies";
+import { photoHandler } from "@/lib/offline/handlers";
+import { MAX_UPLOAD_BYTES, TOO_LARGE_MESSAGE } from "@/lib/upload-client";
+import { addDisplayCopy, deletePhoto, makeCover, orderPhotos } from "../actions";
 
 type Shot = { key: string; label: string };
-type Photo = { id: string; url: string | null; shot: string; label: string };
-
-/** A smaller JPEG copy so AI can read the photo quickly. The original file is uploaded untouched alongside it. */
-async function smallCopy(file: File): Promise<{ blob: Blob | null; width: number | null; height: number | null }> {
-  try {
-    const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, 1568 / Math.max(bmp.width, bmp.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bmp.width * scale); canvas.height = Math.round(bmp.height * scale);
-    canvas.getContext("2d")!.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/jpeg", 0.85));
-    const size = { width: bmp.width, height: bmp.height };
-    bmp.close();
-    return { blob, ...size };
-  } catch { return { blob: null, width: null, height: null }; }
-}
+type Photo = { id: string; url: string | null; displayUrl: string | null; needsDisplayCopy: boolean; shot: string; label: string };
 
 export function Session({ item, shots, photos, canShoot, canRemove }: {
   item: { id: string; code: string; name: string }; shots: Shot[]; photos: Photo[]; canShoot: boolean; canRemove: boolean;
 }) {
   const router = useRouter();
-  const has = useMemo(() => new Set(photos.map((p) => p.shot)), [photos]);
+  const work = usePendingWork();
+  // photos for this item that are saved on the phone but not on the server yet still count as taken
+  const queued = useMemo(() => work.jobs.filter((j) => j.kind === "photo" && j.payload.itemCode === item.code), [work.jobs, item.code]);
+  const has = useMemo(() => new Set([...photos.map((p) => p.shot), ...queued.filter((j) => j.state !== "failed").map((j) => String(j.payload.shot))]), [photos, queued]);
+  const sending = queued.find((j) => j.state === "working");
+  const pct = sending?.progress && sending.progress.total > 0 ? Math.min(100, Math.round((sending.progress.loaded / sending.progress.total) * 100)) : null;
+  const madeCopies = useRef(new Set<string>());
   const firstOpen = shots.findIndex((s) => !has.has(s.key));
   const [index, setIndex] = useState(firstOpen === -1 ? shots.length : firstOpen);
   const [skipped, setSkipped] = useState<string[]>([]);
   const [uploading, setUploading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const [pending, start] = useTransition();
   const input = useRef<HTMLInputElement>(null);
 
@@ -48,21 +45,41 @@ export function Session({ item, shots, photos, canShoot, canRemove }: {
 
   const onFile = async (file: File | undefined, shot: Shot | { key: "other"; label: string }) => {
     if (!file) return;
-    setError(null); setJustSaved(null); setUploading(shot.label);
+    setError(null); setJustSaved(null); setNote(null);
+    if (file.size > MAX_UPLOAD_BYTES) { setError(TOO_LARGE_MESSAGE); if (input.current) input.current.value = ""; return; }
+    setUploading(shot.label);
     try {
-      const small = await smallCopy(file);
-      const form = new FormData();
-      form.set("file", file); form.set("itemId", item.id); form.set("itemCode", item.code); form.set("shot", shot.key);
-      if (small.blob) form.set("preview", new File([small.blob], "preview.jpg", { type: "image/jpeg" }));
-      if (small.width) form.set("width", String(small.width));
-      if (small.height) form.set("height", String(small.height));
-      const r = await uploadPhoto(await prepareUploads(form));
-      if (!r.ok) { setError(r.error); return; }
-      setJustSaved(shot.label);
+      // 1. keep it on the phone first, so a dropped connection or a closed app can't lose it
+      const job = await enqueuePhoto({ file, itemCode: item.code, shot: shot.key, shotLabel: shot.label });
+      // she can move on right away: the photo counts as taken once it is safely on the phone
       if (shot.key !== "other" && current?.key === shot.key) advance(index, shot.key);
-      router.refresh();
-    } catch { setError("The photo didn't upload. Check your connection and try again. Nothing was lost on your phone."); }
+      setUploading(null); if (input.current) input.current.value = ""; // the camera button is free again straight away
+      // 2. the queue uploads it; wait a moment to be able to say "saved" when the connection is fine
+      const state = await settled(job.id, 45_000);
+      if (state === "sent") { setJustSaved(shot.label); router.refresh(); }
+      else if (state === "failed") setError(`${shot.label} couldn't be saved: ${getQueue().snapshot().jobs.find((j) => j.id === job.id)?.lastError ?? "see the waiting list for the reason."} The photo is still on this phone: open the waiting list below to save it or try again.`);
+      else setNote(`${shot.label} is saved on this phone and will upload by itself when the connection is back. Keep going.`);
+    } catch (e) {
+      if (e instanceof QueueFullError) {
+        // no room to keep it on the phone: try sending it straight away instead, and say plainly if that fails too
+        const now = Date.now();
+        const r = await photoHandler({ id: newKey(), kind: "photo", payload: { itemCode: item.code, shot: shot.key }, idempotencyKey: newKey(), label: shot.label, blob: file, blobName: file.name, blobType: file.type, attempts: 0, state: "working", nextAt: 0, lastError: null, createdAt: now, updatedAt: now }, { onProgress: () => {} }).catch(() => null);
+        if (r?.ok) { setJustSaved(shot.label); if (shot.key !== "other" && current?.key === shot.key) advance(index, shot.key); router.refresh(); }
+        else setError(`${e.message} This photo was NOT saved.`);
+      } else setError("The photo couldn't be kept on this phone, so it wasn't saved. Please take it again.");
+    }
     finally { setUploading(null); if (input.current) input.current.value = ""; }
+  };
+  // a HEIC photo that has no JPEG copy yet, opened in a browser that can read it (Safari): make the copy now, once, quietly
+  const fillDisplayCopy = (p: Photo) => {
+    if (!canShoot || !p.url || madeCopies.current.has(p.id)) return;
+    madeCopies.current.add(p.id);
+    void (async () => {
+      const blob = await displayCopyFromUrl(p.url!);
+      if (!blob || blob.size > 4 * 1024 * 1024) return;
+      const fd = new FormData(); fd.set("display", new File([blob], "display.jpg", { type: "image/jpeg" }));
+      await addDisplayCopy(p.id, fd).catch(() => null);
+    })();
   };
   const act = (fn: () => Promise<{ ok: boolean; error?: string }>) => { setError(null); start(async () => { const r = await fn(); if (!r.ok) setError(r.error ?? "That didn't save."); else router.refresh(); }); };
   const move = (i: number, by: -1 | 1) => { const ids = photos.map((p) => p.id); const j = i + by; if (j < 0 || j >= ids.length) return; [ids[i], ids[j]] = [ids[j], ids[i]]; act(() => orderPhotos(item.id, ids)); };
@@ -98,7 +115,7 @@ export function Session({ item, shots, photos, canShoot, canRemove }: {
                 <input ref={input} type="file" accept="image/*" capture="environment" className="sr-only" disabled={!!uploading} aria-label={`Take photo: ${current.label}`} onChange={(e) => onFile(e.target.files?.[0], current)} />
               </label>
               <div aria-live="polite" className="min-h-6 text-sm">
-                {uploading && <span className="text-charcoal-soft">Saving {uploading.toLowerCase()}…</span>}
+                {uploading && <span className="text-charcoal-soft">Saving {uploading.toLowerCase()}…{pct !== null ? ` ${pct}%` : ""}</span>}
                 {!uploading && justSaved && <span className="inline-flex items-center gap-1 font-medium text-sage-deep animate-pop"><Check className="h-4 w-4" aria-hidden /> {justSaved} saved</span>}
               </div>
               <Button variant="ghost" disabled={!!uploading} onClick={() => { setSkipped((s) => [...s, current.key]); setJustSaved(null); advance(index); }}>{has.has(current.key) ? "Next photo" : "Skip this one"}</Button>
@@ -115,7 +132,16 @@ export function Session({ item, shots, photos, canShoot, canRemove }: {
               <div aria-live="polite" className="min-h-6 text-sm">{!uploading && justSaved && <span className="inline-flex items-center gap-1 font-medium text-sage-deep animate-pop"><Check className="h-4 w-4" aria-hidden /> {justSaved} saved</span>}</div>
             </div>
           )}
+          {(uploading || sending) && (
+            <div className="mx-auto mt-2 max-w-xs" data-testid="upload-progress">
+              <div className="h-2 overflow-hidden rounded-full bg-ivory-deep" role="progressbar" aria-label="Upload progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}>
+                <div className={cn("h-full rounded-full bg-sage transition-[width]", pct === null && "w-1/3 animate-pulse")} style={pct === null ? undefined : { width: `${pct}%` }} />
+              </div>
+            </div>
+          )}
+          {note && <div className="mt-3 text-left"><Notice tone="amber">{note}</Notice></div>}
           {error && <div className="mt-3 text-left"><Notice tone="rose">{error}</Notice></div>}
+          <PendingWork className="mt-3 text-left" />
         </Card>
       )}
 
@@ -127,8 +153,7 @@ export function Session({ item, shots, photos, canShoot, canRemove }: {
             {photos.map((p, i) => (
               <li key={p.id} className="rounded-2xl border border-taupe-soft/70 bg-paper p-2">
                 <div className="relative aspect-square overflow-hidden rounded-xl bg-ivory-deep">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  {p.url ? <img src={p.url} alt={`${p.label} of ${item.name}`} loading="lazy" className="h-full w-full object-cover" /> : <div className="flex h-full items-center justify-center text-xs text-taupe">No preview</div>}
+                  <PhotoView src={p.url} displaySrc={p.displayUrl} needsDisplayCopy={p.needsDisplayCopy} alt={`${p.label} of ${item.name}`} onShown={() => fillDisplayCopy(p)} />
                   {i === 0 && <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded-full bg-charcoal/85 px-2 py-0.5 text-xs font-medium text-ivory"><Star className="h-3 w-3" aria-hidden /> Cover</span>}
                 </div>
                 <div className="mt-1.5 truncate text-sm font-medium capitalize">{p.label}</div>

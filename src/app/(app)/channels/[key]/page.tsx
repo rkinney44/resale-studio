@@ -1,7 +1,8 @@
 import { notFound } from "next/navigation";
 import { requireUser } from "@/lib/auth";
 import { Notice, PageHeader } from "@/components/ui";
-import { ACCOUNT_STATUS, feesSet, fmtPercent, getChannel, listingBlockReason, policyReview, restrictionReason } from "@/server/channels";
+import { todayISO } from "@/lib/time";
+import { ACCOUNT_STATUS, feesSet, fmtPercent, getChannel, listingBlockReason, listingSync, policyReview, restrictionReason } from "@/server/channels";
 import type { ChannelForm } from "../actions";
 import { ChannelFormView } from "./channel-form";
 
@@ -12,7 +13,8 @@ export default async function ChannelPage({ params }: { params: Promise<{ key: s
   const { key } = await params;
   const c = await ctx.db((tx) => getChannel(tx, decodeURIComponent(key)));
   if (!c) notFound();
-  const set = feesSet(c), review = policyReview(c.last_policy_review), hard = restrictionReason(c), soft = hard ? null : listingBlockReason(c);
+  const today = todayISO(), sync = listingSync(c);
+  const set = feesSet(c), review = policyReview(c.last_policy_review, new Date(`${today}T12:00:00`)), hard = restrictionReason(c), soft = hard ? null : listingBlockReason(c);
   // Unset fees show as blank ("not set"), never as 0. Zero only appears once she has confirmed the fees.
   const pct = (bp: number) => (set && (bp > 0 || c.fees_verified) ? fmtPercent(bp) : "");
   const initial: ChannelForm = {
@@ -33,8 +35,8 @@ export default async function ChannelPage({ params }: { params: Promise<{ key: s
       {set && !c.fees_verified && <Notice tone="amber">These fees haven&apos;t been marked as checked against the marketplace&apos;s fee page yet.</Notice>}
       {review.state === "never" && <Notice tone="blush">You haven&apos;t recorded reading through this place&apos;s rules yet. No rush. When you do, add the date at the bottom.</Notice>}
       {review.state === "stale" && <Notice tone="blush">It&apos;s been {review.days} days since you last checked this place&apos;s rules. Marketplaces change them now and then, so a quick look is worthwhile when you have time.</Notice>}
-      {c.integration_mode === "api" && <Notice tone="blush" title="Connection status: not verified here">This page only records how you work with {c.name}. It doesn&apos;t show or create a live connection.</Notice>}
-      <ChannelFormView channelKey={c.key} initial={initial} canEdit={ctx.isAdmin} />
+      <Notice tone={sync.automatic ? "sage" : "blush"} title={sync.label}>{sync.detail}</Notice>
+      <ChannelFormView channelKey={c.key} initial={initial} canEdit={ctx.isAdmin} today={today} />
     </div>
   );
 }

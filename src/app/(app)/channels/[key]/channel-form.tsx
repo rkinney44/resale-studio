@@ -16,7 +16,7 @@ function Toggle({ label, hint, checked, onChange, disabled }: { label: string; h
   );
 }
 
-export function ChannelFormView({ channelKey, initial, canEdit }: { channelKey: string; initial: ChannelForm; canEdit: boolean }) {
+export function ChannelFormView({ channelKey, initial, canEdit, today: todayStr }: { channelKey: string; initial: ChannelForm; canEdit: boolean; today: string }) {
   const router = useRouter();
   const [f, setF] = useState<ChannelForm>(initial);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -24,7 +24,6 @@ export function ChannelFormView({ channelKey, initial, canEdit }: { channelKey: 
   const set = <K extends keyof ChannelForm>(k: K, v: ChannelForm[K]) => { setF((x) => ({ ...x, [k]: v })); setMsg(null); };
   const text = (k: keyof ChannelForm) => ({ value: f[k] as string, disabled: !canEdit, onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => set(k, e.target.value as never) });
   const blocked = ["restricted", "suspended", "closed", "historical"].includes(f.account_status);
-  const today = new Date(); const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
 
   return (
     <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); setMsg(null); start(async () => {

@@ -319,16 +319,16 @@ describe("the fast search and progress functions keep the same rules as the tabl
       await expect(t.asUser(u, (tx) => inv.searchItems(tx, { q: "lulus" }, noFin))).rejects.toThrow(/not allowed/i);
       await expect(t.asUser(u, (tx) => inv.recoveryProgress(tx, noFin))).rejects.toThrow(/not allowed/i);
     }
-    await expect(t.asService(async (tx) => { await tx`set local role anon`; return tx`select * from app.inv_search_ids('{}'::jsonb)`; })).rejects.toThrow(/permission denied/i);
+    await expect(t.asService(async (tx) => { await tx`set local role anon`; return tx`select * from app.inv_search_page('{}'::jsonb)`; })).rejects.toThrow(/permission denied/i);
     await expect(t.asService(async (tx) => { await tx`set local role anon`; return tx`select app.inv_progress()`; })).rejects.toThrow(/permission denied/i);
   });
   it("never answer cost questions for someone without financial access, even if asked directly", async () => {
-    const all = await t.asUser(assistant, (tx) => tx`select id from app.inv_search_ids(${tx.json({ words: ["lulus"], cost_unknown: false })})`);
-    const sneaky = await t.asUser(assistant, (tx) => tx`select id from app.inv_search_ids(${tx.json({ words: ["lulus"], cost_unknown: true })})`);
+    const all = await t.asUser(assistant, (tx) => tx`select id from app.inv_search_page(${tx.json({ words: ["lulus"], cost_unknown: false })})`);
+    const sneaky = await t.asUser(assistant, (tx) => tx`select id from app.inv_search_page(${tx.json({ words: ["lulus"], cost_unknown: true })})`);
     expect(sneaky.length).toBe(all.length); // the cost filter is ignored, so nothing about cost can be inferred
     const p = (await t.asUser(assistant, (tx) => tx`select app.inv_progress() as p`))[0].p;
     expect(p.verified_cost).toBeNull(); expect(p.unmatched_receipts).toBeNull();
-    const owned = await t.asUser(owner, (tx) => tx`select id from app.inv_search_ids(${tx.json({ words: ["lulus"], cost_unknown: true })})`);
+    const owned = await t.asUser(owner, (tx) => tx`select id from app.inv_search_page(${tx.json({ words: ["lulus"], cost_unknown: true })})`);
     expect(owned.length).toBeLessThan(all.length);
   });
   it("treat odd input as plain text", async () => {
@@ -378,5 +378,54 @@ describe("products", () => {
     expect(await t.asUser(assistant, (tx) => inv.findProductByUpc(tx, "999999999999"))).toBeNull();
     const s = await t.asUser(assistant, (tx) => inv.intakeSuggestions(tx));
     expect(s.brands).toEqual(expect.arrayContaining(["Lulus", "Baggu"])); expect(s.categories).toEqual(expect.arrayContaining(["Dress"]));
+  });
+});
+
+// Wave 2: result counts, the Home filters, and keyset paging for products.
+describe("result counts and paging", () => {
+  it("search reports the size of the whole result, not of the page", async () => {
+    const p1 = await t.asUser(assistant, (tx) => inv.searchItems(tx, { q: "levi", limit: 48 }, noFin));
+    expect(p1.items).toHaveLength(48);
+    expect(p1.total).toBe(103);
+    const p2 = await t.asUser(assistant, (tx) => inv.searchItems(tx, { q: "levi", limit: 48, before: p1.nextBefore }, noFin));
+    expect(p2.total).toBe(103);                                    // the same on every page
+    expect((await t.asUser(assistant, (tx) => inv.searchItems(tx, { q: "nothing-matches-this" }, noFin))).total).toBe(0);
+    const everything = await t.asUser(assistant, (tx) => inv.searchItems(tx, {}, noFin));
+    const real = (await t.asService((tx) => tx`select count(*)::int as n from items where status <> 'reserved_label'`))[0].n;
+    expect(everything.total).toBe(real);
+    expect(everything.items.length).toBeLessThan(real);
+    // the cost filter still does nothing for people who can't see money, in the count as well as the list
+    const fl = await t.asUser(assistant, (tx) => inv.searchItems(tx, { costUnknown: true }, noFin));
+    expect(fl.total).toBe(real);
+    expect((await t.asUser(owner, (tx) => inv.searchItems(tx, { costUnknown: true }, fin))).total).toBeLessThan(real);
+  });
+
+  it("the place and needs filters count exactly what the database says", async () => {
+    const n = async (sql: (tx: import("@/lib/db").Tx) => Promise<{ n: number }[]>) => (await t.asService(sql))[0].n;
+    const total = async (f: Parameters<typeof inv.searchItems>[1]) => (await t.asUser(assistant, (tx) => inv.searchItems(tx, f, noFin))).total;
+    expect(await total({ place: "noshelf" })).toBe(await n((tx) => tx`select count(*)::int as n from items where status in ('in_stock','processing','listed','returned') and location_id is null`));
+    expect(await total({ place: "shelf" })).toBe(await n((tx) => tx`select count(*)::int as n from items i join locations l on l.id = i.location_id where i.status in ('in_stock','processing','listed','returned') and l.kind <> 'station'`));
+    expect(await total({ needs: "product" })).toBe(await n((tx) => tx`select count(*)::int as n from items where status in ('in_stock','processing','listed','reserved','returned') and product_id is null`));
+    expect(await total({ status: "waiting" })).toBe(await n((tx) => tx`select count(*)::int as n from items where status = 'sold'`));
+    // an unknown filter value is ignored, never an error and never a silent empty list
+    expect(await total({ place: "moon", needs: "sleep" })).toBe(await total({}));
+    for (const u of [await t.makeUser("inventory_assistant", { active: false })]) {
+      await expect(t.asUser(u, (tx) => tx`select app.inv_search_total('{}'::jsonb)`)).rejects.toThrow(/not allowed/i);
+      await expect(t.asUser(u, (tx) => tx`select * from app.inv_search_page('{}'::jsonb)`)).rejects.toThrow(/not allowed/i);
+    }
+  });
+
+  it("products page by product number, so a product added mid-way never repeats or hides one", async () => {
+    await t.asUser(owner, (tx) => tx`insert into products(name, brand) select 'Keyset ' || g, 'Pager' from generate_series(1, 45) g`);
+    const p1 = await t.asUser(assistant, (tx) => inv.listProducts(tx, { q: "pager", limit: 40 }));
+    expect(p1.products).toHaveLength(40); expect(p1.total).toBe(45); expect(p1.hasMore).toBe(true); expect(p1.nextBefore).not.toBeNull();
+    await t.asUser(owner, (tx) => inv.createProduct(tx, { name: "Keyset newcomer", brand: "Pager" })); // arrives while she is on page 1
+    const p2 = await t.asUser(assistant, (tx) => inv.listProducts(tx, { q: "pager", limit: 40, before: p1.nextBefore }));
+    expect(p2.products).toHaveLength(5); expect(p2.nextBefore).toBeNull();
+    expect(p2.total).toBe(46);                                     // the total is live; the page is not disturbed
+    const ids = [...p1.products, ...p2.products].map((p) => p.id);
+    expect(new Set(ids).size).toBe(45);                            // all 45 originals exactly once (offset paging would have repeated one)
+    expect([...p1.products, ...p2.products].some((p) => p.name === "Keyset newcomer")).toBe(false);
+    expect(Object.keys(p1.products[0])).not.toContain("product_seq");
   });
 });

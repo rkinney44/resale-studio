@@ -42,7 +42,8 @@ function nextLetter(taken: string[]): string {
   return "";
 }
 
-function UnitForm({ areas, taken }: { areas: { id: string; label: string }[]; taken: string[] }) {
+/** The shelving unit wizard. Also shown on the first-run screen, where `next="welcome"` sends her back there afterwards. */
+export function UnitForm({ areas, taken, next }: { areas: { id: string; label: string }[]; taken: string[]; next?: "welcome" }) {
   const [state, action] = useActionState(addUnit, null);
   const [unit, setUnit] = useState(() => nextLetter(taken));
   const [shelves, setShelves] = useState("4");
@@ -57,6 +58,7 @@ function UnitForm({ areas, taken }: { areas: { id: string; label: string }[]; ta
   return (
     <Card>
       <form action={action} className="space-y-4">
+        {next && <input type="hidden" name="next" value={next} />}
         <Field label="Letter for this unit" hint="One to three letters. It goes on every label, like A-03-02.">
           <Input name="unit" value={unit} onChange={(e) => setUnit(e.target.value.replace(/[^a-zA-Z]/g, "").toUpperCase().slice(0, 3))} autoCapitalize="characters" autoCorrect="off" required />
         </Field>

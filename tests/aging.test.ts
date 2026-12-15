@@ -180,3 +180,53 @@ describe("liquidation scenario math", () => {
     expect(r.revenueCents).toBe(3000 + 3600 + 3600); expect(r.knownCostCents).toBe(800); expect(r.unknownCostUnits).toBe(2);
   });
 });
+
+// Wave 2: lists are paged in the database and every count is of the whole set.
+describe("paging and totals on Move It Along", () => {
+  it("pages a range without repeats, shows the real total, and stays stable when something arrives mid-way", async () => {
+    await t.asUser(owner, async (tx) => { await core.createItems(tx, { count: 120, productId: product, userId: owner }); });
+    const buckets = await t.asUser(owner, (tx) => aging.agingSummary(tx, false));
+    const first = buckets[0];                        // 0 to 30 days: the 120 new pieces plus whatever the tests above left in the range
+    expect(first.count).toBeGreaterThanOrEqual(120);
+    expect(await t.asUser(owner, (tx) => aging.agedItemsTotal(tx, { bucket: first }))).toBe(first.count);
+    const seen: string[] = [];
+    let after: string | null = null, pages = 0;
+    do {
+      const page: Awaited<ReturnType<typeof aging.agedItemsPage>> = await t.asUser(owner, (tx) => aging.agedItemsPage(tx, { bucket: first, after }, false));
+      expect(page.total).toBe(first.count + (pages === 0 ? 0 : 1)); // always the whole range as it stands, never the page: one more once the newcomer arrives
+      expect(page.items.length).toBeLessThanOrEqual(aging.AGED_PAGE);
+      seen.push(...page.items.map((i) => i.id));
+      if (pages === 0) await t.asUser(owner, async (tx) => { await core.createItems(tx, { count: 1, productId: product, userId: owner }); }); // a new piece arrives while she is on page 1
+      after = page.next; pages++;
+    } while (after && pages < 20);
+    expect(new Set(seen).size).toBe(seen.length);    // no piece shown twice
+    expect(seen.length).toBe(first.count + 1);       // every piece that was there, plus the newcomer at the end
+    expect(pages).toBe(Math.ceil((first.count + 1) / aging.AGED_PAGE));
+    expect((await t.asUser(owner, (tx) => aging.agedItemsPage(tx, { bucket: first, after: "garbage" }, false))).items).toHaveLength(aging.AGED_PAGE);
+  });
+
+  it("the what-if calculator works on the whole chosen set and reports its true size", async () => {
+    const buckets = await t.asUser(owner, (tx) => aging.agingSummary(tx, true));
+    const set = await t.asUser(owner, (tx) => aging.scenarioItems(tx, { bucket: buckets[0] }));
+    expect(set.total).toBe(buckets[0].count);
+    expect(set.items).toHaveLength(buckets[0].count); // well under the 20,000 cap, so nothing is left out
+    const all = await t.asUser(owner, (tx) => aging.scenarioItems(tx, {}));
+    expect(all.total).toBe(buckets.reduce((s, b) => s + b.count, 0));
+    // unknown cost stays unknown (null), never zero
+    expect(set.items.filter((i) => i.cost_cents === null).length).toBeGreaterThanOrEqual(120);
+    expect(set.items.some((i) => i.cost_cents === 0)).toBe(false);
+  });
+
+  it("price suggestions show a page and the real total; brand and category pickers are bounded", async () => {
+    await t.asUser(owner, async (tx) => {
+      await tx`insert into tasks(kind, title, data) select 'markdown_proposal', 'New price ' || g, '{"from": 1000, "to": 800}'::jsonb from generate_series(1, 60) g`;
+    });
+    const total = await t.asUser(owner, (tx) => aging.openProposalsTotal(tx));
+    expect(total).toBeGreaterThanOrEqual(60);
+    expect((await t.asUser(owner, (tx) => aging.openProposals(tx))).length).toBe(aging.PROPOSAL_PAGE);
+    expect((await t.asUser(owner, (tx) => aging.openProposals(tx, 500))).length).toBe(total);
+    const f = await t.asUser(owner, (tx) => aging.onHandFacets(tx));
+    expect(f.brands).toContain("Aritzia"); expect(f.moreBrands).toBe(false);
+    await t.asService((tx) => tx`update tasks set status = 'dismissed' where kind = 'markdown_proposal' and title like 'New price %'`);
+  });
+});

@@ -1,9 +1,10 @@
+import Link from "next/link";
 import { can, requireFin } from "@/lib/auth";
 import { Badge, Card, CardTitle, EmptyState, Field, Input, Money, Notice, PageHeader, SectionTitle, Select } from "@/components/ui";
-import { dollars, listOwnerEntries, ownerTotals } from "@/server/accounting";
+import { dollars, listOwnerEntriesPage, ownerTotals } from "@/server/accounting";
 import { saveOwnerEntryAction } from "../actions";
 import { ActionForm, Submit } from "../_ui/action-form";
-import { Line, MoneyNav } from "../_ui/bits";
+import { Line, MoneyNav, Pager } from "../_ui/bits";
 import { fmtDay, today } from "../_ui/format";
 
 export const metadata = { title: "My money in and out" };
@@ -21,9 +22,11 @@ function Fields({ e }: { e?: { happened_on: string; kind: string; amount_cents: 
   );
 }
 
-export default async function OwnerPage() {
+export default async function OwnerPage({ searchParams }: { searchParams?: Promise<{ kind?: string; page?: string }> } = {}) {
   const ctx = await requireFin();
-  const { rows, totals } = await ctx.db(async (tx) => ({ rows: await listOwnerEntries(tx), totals: await ownerTotals(tx) }));
+  const sp = (await searchParams) ?? {};
+  const { list, totals } = await ctx.db(async (tx) => ({ list: await listOwnerEntriesPage(tx, { kind: sp.kind, page: sp.page }), totals: await ownerTotals(tx) }));
+  const rows = list.rows;
   const write = can(ctx, "finance");
   return (
     <div className="mx-auto max-w-2xl">
@@ -34,12 +37,17 @@ export default async function OwnerPage() {
         <Card><CardTitle>Add an entry</CardTitle>
           <ActionForm action={saveOwnerEntryAction.bind(null, null)} className="mt-2 space-y-3" resetOnSuccess><Fields /><Submit className="w-full">Add</Submit></ActionForm></Card>
       )}
-      {rows.length > 0 && (
+      {(list.total > 0 || totals.putInCents > 0 || totals.takenOutCents > 0) && (
         <Card className="mt-4"><CardTitle>All time</CardTitle>
           <Line label="Put in"><Money cents={totals.putInCents} /></Line><Line label="Taken out">-<Money cents={totals.takenOutCents} /></Line>
           <Line label={totals.netCents >= 0 ? "Still in the business" : "Taken out beyond what was put in"} strong><Money cents={Math.abs(totals.netCents)} /></Line></Card>
       )}
       <SectionTitle>Entries</SectionTitle>
+      <nav aria-label="Filter entries" className="mb-3 flex gap-2">
+        {[["", "All"], ["contribution", "Money in"], ["withdrawal", "Money out"]].map(([k, label]) => (
+          <Link key={k} href={k ? `/money/owner?kind=${k}` : "/money/owner"} aria-current={(sp.kind ?? "") === k ? "true" : undefined}
+            className={`flex h-11 items-center rounded-full border px-4 text-sm ${(sp.kind ?? "") === k ? "border-charcoal bg-charcoal text-ivory" : "border-taupe-soft bg-paper"}`}>{label}</Link>))}
+      </nav>
       {rows.length === 0 ? <EmptyState title="Nothing recorded yet" body="If you've paid for inventory from your personal account, or moved money to yourself, add it here." /> : (
         <ul className="space-y-2">{rows.map((e) => (
           <li key={e.id} className="rounded-2xl border border-taupe-soft/70 bg-paper p-3">
@@ -53,6 +61,7 @@ export default async function OwnerPage() {
             )}
           </li>))}</ul>
       )}
+      <Pager base="/money/owner" page={list.page} pages={list.pages} total={list.total} pageSize={list.pageSize} noun="entry" plural="entries" params={{ kind: sp.kind }} />
     </div>
   );
 }

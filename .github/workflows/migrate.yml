@@ -1,0 +1,104 @@
+# Applies database migrations to the development or production Supabase project, on demand.
+# Start it from the repository's Actions tab ("Run workflow"). It never runs by itself.
+#
+# BUILT, NOT YET RUN: no GitHub repository or Supabase project existed when this was written.
+#
+# One-time setup (repository Settings, Environments):
+#   - create two environments named exactly "development" and "production";
+#   - in EACH, add one environment secret named DATABASE_URL: that project's DIRECT connection string, or its SESSION
+#     POOLER string (port 5432). GitHub's runners may not reach an IPv6-only direct address; use the session pooler
+#     string if the first run cannot connect. Never the transaction pooler (port 6543).
+#   - on "production", add yourself under Required reviewers and limit deployment branches to main, if your plan offers
+#     those rules for a private repository (check current terms: GitHub's documentation ties environments, environment
+#     secrets and protection rules for private repositories to paid plans).
+# Whatever the plan, production also needs the word "production" typed into the confirm box, and only runs from main.
+# Without environments, run the same thing from your own computer instead: see docs/03-deployment.md.
+name: Migrate database
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Which Supabase project
+        type: choice
+        required: true
+        default: development
+        options:
+          - development
+          - production
+      mode:
+        description: status = list only, dry-run = say what would run, apply = run pending migrations
+        type: choice
+        required: true
+        default: status
+        options:
+          - status
+          - dry-run
+          - apply
+      confirm:
+        description: To apply to production, type the word production here
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The environment supplies DATABASE_URL, and its protection rules (if any) must pass before the job starts.
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Production safety checks
+        if: inputs.environment == 'production' && inputs.mode == 'apply'
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then echo "Production migrations only run from main."; exit 1; fi
+          if [ "$CONFIRM" != "production" ]; then echo "Type the word production in the confirm box to apply to production."; exit 1; fi
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check the connection secret exists
+        run: |
+          if [ -z "$DATABASE_URL" ]; then echo "The $ENVIRONMENT environment has no DATABASE_URL secret."; exit 1; fi
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ENVIRONMENT: ${{ inputs.environment }}
+
+      - name: Status before
+        run: node scripts/migrate.mjs --status
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+      - name: Dry run
+        if: inputs.mode == 'dry-run'
+        run: node scripts/migrate.mjs --dry-run
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+      - name: Apply
+        if: inputs.mode == 'apply'
+        run: node scripts/migrate.mjs
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+      - name: Status after
+        if: inputs.mode == 'apply'
+        run: node scripts/migrate.mjs --status
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}

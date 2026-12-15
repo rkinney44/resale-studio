@@ -5,7 +5,7 @@ import { fmtPercent } from "@/server/channels";
 import { listPriceRules } from "@/server/listings";
 import { deletePriceRuleAction, setPriceRuleActiveAction } from "../actions";
 import { ActionButton } from "../../orders/_components/client";
-import { NewRule } from "./rules-client";
+import { EditRule, NewRule } from "./rules-client";
 
 export const metadata = { title: "Pricing rules" };
 
@@ -34,6 +34,13 @@ export default async function PricingRulesPage() {
                 <div className="mt-2 flex flex-wrap gap-2">
                   <ActionButton action={setPriceRuleActiveAction.bind(null, r.id, !r.active)} variant="secondary" size="sm">{r.active ? "Turn off" : "Turn on"}</ActionButton>
                   <ActionButton action={deletePriceRuleAction.bind(null, r.id)} variant="ghost" size="sm" confirm={`Remove the rule “${r.name}”?`}>Remove</ActionButton>
+                  <EditRule id={r.id} initial={{
+                    name: r.name, brand: r.brand ?? "", category: r.category ?? "",
+                    multiple: r.multiple_of_cost_bp != null ? String(r.multiple_of_cost_bp / 10000) : "",
+                    percentOfRetail: r.percent_of_retail_bp != null ? fmtPercent(r.percent_of_retail_bp) : "",
+                    minMargin: r.min_margin_bp != null ? fmtPercent(r.min_margin_bp) : "",
+                    floor: r.floor_cents != null ? (r.floor_cents / 100).toFixed(2) : "",
+                  }} />
                 </div>
               )}
             </li>

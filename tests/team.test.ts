@@ -109,9 +109,55 @@ describe("team and access", () => {
     await team.changeOwnPassword({ userId: helper, email: "helper@example.test", current: "brand-new-pass-3", next: "another-pass-44" });
     expect(await team.authAdmin.verifyPassword("helper@example.test", "another-pass-44")).toBe(true);
   });
+  it("turning a person off also blocks their sign-in itself, and turning them back on restores it", async () => {
+    // before: the helper can sign in (right password, not blocked)
+    expect(await team.authAdmin.verifyPassword("helper@example.test", "another-pass-44")).toBe(true);
+    await t.asUser(owner, (tx) => team.updateMember(tx, helper, { active: false }));
+    const off = await team.syncSignInBlocks();
+    expect(off.blocked).toContain(helper); expect(off.failed).toEqual([]);
+    // the right password no longer gets them in at all, and the team row remembers the block
+    expect(await team.authAdmin.verifyPassword("helper@example.test", "another-pass-44")).toBe(false);
+    expect((await t.asService((tx) => tx`select banned_until > now() + interval '50 years' as banned from auth.users where id = ${helper}`))[0].banned).toBe(true);
+    expect((await t.asService((tx) => tx`select signin_blocked_at is not null as blocked from profiles where user_id = ${helper}`))[0].blocked).toBe(true);
+    // the sign-in still exists with the same id, so past records and the change history still name them
+    expect((await t.asService((tx) => tx`select count(*)::int as n from auth.users where id = ${helper}`))[0].n).toBe(1);
+    expect((await team.syncSignInBlocks()).blocked).not.toContain(helper); // nothing left to do: safe to run again
+    // people who are on are never blocked
+    expect((await t.asService((tx) => tx`select count(*)::int as n from auth.users u join profiles p on p.user_id = u.id where p.active and u.banned_until is not null`))[0].n).toBe(0);
+    // back on: the block is lifted
+    await t.asUser(owner, (tx) => team.updateMember(tx, helper, { active: true }));
+    const on = await team.syncSignInBlocks();
+    expect(on.unblocked).toContain(helper);
+    expect(await team.authAdmin.verifyPassword("helper@example.test", "another-pass-44")).toBe(true);
+    expect((await t.asService((tx) => tx`select signin_blocked_at from profiles where user_id = ${helper}`))[0].signin_blocked_at).toBeNull();
+    // an end date that passed does the same through the daily job's two calls
+    const id = await team.authAdmin.createUser("temp-block@example.test", "temporary-pass-9");
+    await t.asUser(owner, (tx) => team.addMember(tx, { userId: id, email: "temp-block@example.test", role: "inventory_assistant", expiresOn: new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10) }));
+    await t.asService((tx) => team.deactivateExpired(tx));
+    expect((await team.syncSignInBlocks()).blocked).toContain(id);
+    expect(await team.authAdmin.verifyPassword("temp-block@example.test", "temporary-pass-9")).toBe(false);
+    // the last owner is still protected: they cannot be turned off, so they can never be blocked
+    await expect(t.asUser(owner, (tx) => team.updateMember(tx, owner, { active: false }))).rejects.toThrow(/only owner/);
+    expect((await t.asService((tx) => tx`select banned_until from auth.users where id = ${owner}`))[0].banned_until).toBeNull();
+  });
+  it("a failure to reach the sign-in system is reported and retried on the next call, never thrown", async () => {
+    const real = team.authAdmin.setBlocked;
+    await t.asUser(owner, (tx) => team.updateMember(tx, helper, { active: false }));
+    team.authAdmin.setBlocked = async () => { throw new Error("sign-in service unreachable"); };
+    try {
+      const r = await team.syncSignInBlocks();
+      expect(r.failed).toEqual([{ user_id: helper, error: "sign-in service unreachable" }]);
+      // their data access is off regardless
+      expect(await denied(t.asUser(helper, (tx) => tx`select * from items`))).toBe(true);
+    } finally { team.authAdmin.setBlocked = real; }
+    expect((await team.syncSignInBlocks()).blocked).toEqual([helper]); // retried and done
+    await t.asUser(owner, (tx) => team.updateMember(tx, helper, { active: true }));
+    expect((await team.syncSignInBlocks()).unblocked).toEqual([helper]);
+  });
   it("keeps a readable history of access changes", async () => {
     const log = await t.asUser(owner, (tx) => team.accessLog(tx, 200));
     const about = (name: string) => log.filter((l) => l.about === name).map((l) => l.what);
+    expect(about("Helper")).toEqual(expect.arrayContaining(["Sign-in blocked", "Sign-in unblocked"]));
     expect(about("Helper")).toEqual(expect.arrayContaining(["Password was reset by the owner", "Access turned off", "Access turned back on", "Financial access turned on", "Financial access turned off", "Added to the team as Inventory assistant"]));
     expect(log.find((l) => l.what === "Access turned off" && l.about === "Helper")?.who).toBe("owner");
     expect(log.some((l) => l.who?.startsWith("Automatic") && l.what.startsWith("Access turned off"))).toBe(true); // the end-date job
@@ -124,7 +170,7 @@ describe("settings and system check", () => {
     await t.asUser(partner, (tx) => team.saveBusiness(tx, { name: "Kait's Closet" }));
     await t.asUser(owner, (tx) => team.saveAccountingReview(tx, { reviewed: true, reviewedOn: "2026-12-01" }));
     const s = await t.asUser(helper, (tx) => team.getStudioSettings(tx));
-    expect(s.business).toEqual({ name: "Kait's Closet", owner_name: "Kaitlyn" });
+    expect(s.business).toEqual({ name: "Kait's Closet", owner_name: "Kaitlyn", timezone: "America/Chicago" }); // the time zone is now part of the business settings
     expect(s.accounting).toEqual({ method: "specific_identification", reviewed_with_accountant: true, reviewed_on: "2026-12-01" });
     await expect(t.asUser(helper, (tx) => team.saveBusiness(tx, { name: "Mine now" }))).rejects.toThrow();
     await expect(t.asUser(owner, (tx) => team.saveBusiness(tx, { name: "  " }))).rejects.toThrow(/business name/);

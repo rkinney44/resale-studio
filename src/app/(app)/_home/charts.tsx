@@ -82,3 +82,34 @@ export function ShareBars({ rows }: { rows: { label: string; value: number; sub?
     </ul>
   );
 }
+
+/**
+ * A small trend line for one measure over days. Days that were never measured are simply not on the line (no invented points);
+ * the first and last values are written out, and the same numbers are in a table underneath.
+ */
+export function TrendLine({ points, summary, caption, unit }: { points: { label: string; value: number }[]; summary: string; caption: string; unit: string }) {
+  const W = 320, H = 64, pad = 6;
+  if (points.length < 2) return null;
+  const max = Math.max(...points.map((p) => p.value)), min = Math.min(...points.map((p) => p.value));
+  const span = Math.max(1, max - min);
+  const x = (i: number) => pad + (i * (W - pad * 2)) / (points.length - 1);
+  const y = (v: number) => pad + ((max - v) / span) * (H - pad * 2);
+  const last = points[points.length - 1];
+  return (
+    <figure className="m-0">
+      <svg viewBox={`0 0 ${W} ${H}`} className="h-16 w-full" role="img" aria-label={summary} preserveAspectRatio="none">
+        <polyline fill="none" stroke={SERIES_A} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" points={points.map((p, i) => `${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join(" ")} />
+        <circle cx={x(points.length - 1)} cy={y(last.value)} r={3.5} fill={SERIES_A}><title>{`${last.label}: ${last.value.toLocaleString()} ${unit}`}</title></circle>
+      </svg>
+      <div className="flex justify-between text-xs tabular-nums text-taupe-deep"><span>{points[0].label}: {points[0].value.toLocaleString()}</span><span>{last.label}: {last.value.toLocaleString()}</span></div>
+      <details className="mt-1 text-sm">
+        <summary className="cursor-pointer py-2 text-charcoal-soft underline-offset-2 hover:underline">See the numbers</summary>
+        <table className="w-full text-left tabular-nums">
+          <caption className="sr-only">{caption}</caption>
+          <thead><tr className="text-xs uppercase tracking-wide text-taupe-deep"><th className="py-1 pr-3 font-medium">Day</th><th className="py-1 font-medium">{unit}</th></tr></thead>
+          <tbody>{points.map((p, i) => <tr key={i} className="border-t border-taupe-soft/70"><td className="py-1 pr-3">{p.label}</td><td className="py-1">{p.value.toLocaleString()}</td></tr>)}</tbody>
+        </table>
+      </details>
+    </figure>
+  );
+}

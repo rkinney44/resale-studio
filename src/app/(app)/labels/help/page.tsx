@@ -50,8 +50,10 @@ export default async function LabelHelpPage() {
           "Back in the print screen choose Actual size (100%), then Print.",
         ]} />
         <Steps title="iPhone or iPad" steps={[
-          "The QL-800 itself connects by USB only, so it can't print from an iPhone or iPad. Print from a computer, or use the CSV with Brother's software there.",
-          "The wireless models (QL-810W, QL-820NWB) support AirPrint: open the PDF, tap Share, then Print, choose the printer, and check that the paper shows 62 x 29 mm.",
+          "The QL-800 connects by USB only (Brother's specification lists no other connection), so it can't print from an iPhone or iPad. Print from a Mac or Windows computer.",
+          "Brother says the wireless models (QL-810W, QL-820NWB) print from Apple devices over Wi-Fi with AirPrint or Brother's iPrint&Label app. The printer and the phone must be on the same Wi-Fi network.",
+          "To try it: open the label PDF, tap Share, then Print, choose the printer, and check the preview shows one label per page at 62 x 29 mm. Whether AirPrint keeps this small page size exactly has not been checked on a real printer. Print the test label first.",
+          "If the size comes out wrong from the phone, print label runs from a computer instead. Preprinted rolls are printed in big runs anyway, so this costs little.",
         ]} />
         <Steps title="Using Brother P-touch Editor instead (CSV)" steps={[
           "In the app, download the spreadsheet (CSV) for your items.",
@@ -94,8 +96,9 @@ export default async function LabelHelpPage() {
           "Print the PDF at Actual size.",
         ]} />
         <Steps title="iPhone or iPad" steps={[
-          "The wireless Rollo supports AirPrint: Share, Print, choose the Rollo, paper 4 x 6 in.",
-          "The USB Rollo needs a computer.",
+          "Rollo says its Wireless printer (model X1040) is AirPrint certified: Share, Print, choose the Rollo, paper 4 x 6 in. The phone and the printer must be on the same Wi-Fi.",
+          "Rollo's own help says PDF labels print reliably from an iPhone or iPad but pictures (PNG, JPG, screenshots) do not. So for a shipping label, use the order's \"Print as 4 x 6\" link: the app turns a picture label into a one page 4 x 6 PDF first.",
+          "The USB Rollo (model X1038) needs a Mac or Windows computer. Rollo says it does not print from a phone or tablet.",
         ]} />
       </Card>
 
@@ -109,6 +112,7 @@ export default async function LabelHelpPage() {
         <p>Bluetooth and USB barcode scanners work like a keyboard: pair or plug in, tap the scan box in the app, and scan. The scanner should send Enter after each code (most do out of the box).</p>
         <p>Your phone&rsquo;s camera works too: tap the camera button next to any scan box and allow the camera when asked.</p>
         <p>If a scanner won&rsquo;t read the bars, print with the square (QR) code style, or check the scanner&rsquo;s manual to make sure Code 128 is turned on.</p>
+        <p>With an iPhone or iPad, the scanner must be in its keyboard mode (often called HID or Basic mode). A scanner that only reads bars cannot read the square (QR) style: pick one that reads both if you plan to use square codes.</p>
       </Card>
     </div>
   );

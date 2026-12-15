@@ -3,11 +3,13 @@ import { requireUser } from "@/lib/auth";
 import { env } from "@/lib/env";
 import { getFile, putFile } from "@/lib/storage";
 import { aiConfigured } from "@/server/ai";
+import { orphanCleanupLive } from "@/server/notify";
 import { FORMATS, ITEM_FORMATS, getLabelSettings } from "@/server/labels";
-import { getStudioSettings, ROLE_INFO, systemCheck, type Check } from "@/server/team";
+import { fmtDate } from "@/lib/time";
+import { getStudioSettings, ROLE_INFO, systemCheck, TIMEZONES, type Check } from "@/server/team";
 import { Badge, buttonClass, Card, CardTitle, Field, Input, Notice, PageHeader, SectionTitle, Select } from "@/components/ui";
 import { ActionForm } from "../data/_ui/action-form";
-import { saveAccountingAction, saveBusinessAction, saveLabelAction } from "./actions";
+import { saveAccountingAction, saveBusinessAction, saveLabelAction, saveTimeZoneAction } from "./actions";
 
 export const metadata = { title: "Settings" };
 
@@ -22,6 +24,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
   const data = admin ? await ctx.db(async (tx) => ({
     studio: await getStudioSettings(tx),
     label: await getLabelSettings(tx),
+    cleanupLive: await orphanCleanupLive(tx),
     // the check writes a small test file, so it only runs when asked for
     checks: check === "1" ? await systemCheck(tx, { storage: { put: putFile, get: getFile }, aiConfigured: aiConfigured() }) : null,
   })) : null;
@@ -66,6 +69,39 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
             </ActionForm>
           </Card>
 
+          <Card className="mt-3">
+            <CardTitle>Time zone</CardTitle>
+            <p className="mt-1 text-sm text-charcoal-soft">Where the business is. “Today”, the dates on every screen, report days and helper end dates all follow it.</p>
+            {ctx.profile.role === "owner" ? (
+              <ActionForm action={saveTimeZoneAction} submit="Save time zone" className="mt-3 space-y-3">
+                <Field label="Business time zone">
+                  <Select name="timezone" defaultValue={data.studio.business.timezone}>
+                    {!TIMEZONES.some((g) => g.zones.some((z) => z.id === data.studio.business.timezone)) && <option value={data.studio.business.timezone}>{data.studio.business.timezone}</option>}
+                    {TIMEZONES.map((g) => (
+                      <optgroup key={g.group} label={g.group}>{g.zones.map((z) => <option key={z.id} value={z.id}>{z.label}</option>)}</optgroup>
+                    ))}
+                  </Select>
+                </Field>
+              </ActionForm>
+            ) : (
+              <p className="mt-2">{data.studio.business.timezone} <span className="text-sm text-charcoal-soft">(only the owner can change it)</span></p>
+            )}
+          </Card>
+
+          <SectionTitle>Alerts and problems</SectionTitle>
+          <Card>
+            <CardTitle>Alerts by email and on your phone</CardTitle>
+            <p className="mt-1 text-sm text-charcoal-soft">Choose which Heads Up notices should also reach you when the app is closed, such as an item that sold but is still listed somewhere else.</p>
+            <Link href="/settings/alerts" className={buttonClass("secondary", "md", "mt-3")}>Set up alerts</Link>
+          </Card>
+          {ctx.profile.role === "owner" && (
+            <Card className="mt-3">
+              <CardTitle>Problems</CardTitle>
+              <p className="mt-1 text-sm text-charcoal-soft">If a screen ever fails, it is written down here in plain words, so nobody has to remember what happened.</p>
+              <Link href="/settings/problems" className={buttonClass("secondary", "md", "mt-3")}>See recent problems</Link>
+            </Card>
+          )}
+
           <SectionTitle>Labels</SectionTitle>
           <Card>
             <ActionForm action={saveLabelAction} submit="Save" className="space-y-3">
@@ -97,7 +133,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
               <Field label="Date reviewed" hint="Left empty, today is used."><Input type="date" name="reviewed_on" defaultValue={data.studio.accounting.reviewed_on ?? ""} /></Field>
             </ActionForm>
             {data.studio.accounting.reviewed_with_accountant
-              ? <p className="mt-3 text-sm text-sage-deep">Reviewed with your accountant{data.studio.accounting.reviewed_on ? ` on ${data.studio.accounting.reviewed_on}` : ""}.</p>
+              ? <p className="mt-3 text-sm text-sage-deep">Reviewed with your accountant{data.studio.accounting.reviewed_on ? ` on ${fmtDate(data.studio.accounting.reviewed_on)}` : ""}.</p>
               : <p className="mt-3 text-sm text-charcoal-soft">Not reviewed with an accountant yet.</p>}
           </Card>
 
@@ -111,6 +147,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
               It is switched on by two settings in the hosting service (Vercel, Settings, Environment Variables): <code>ANTHROPIC_API_KEY</code> ({env.anthropicKey ? "set" : "not set"}) and <code>AI_MODEL</code> ({env.aiModel ? "set" : "not set"}).
               The key itself is never shown here or sent to a browser.
             </p>
+            <Link href="/ai" className={buttonClass("secondary", "md", "mt-3")}>AI status, usage and limits</Link>
           </Card>
 
           <SectionTitle>Photos and files</SectionTitle>
@@ -122,6 +159,15 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           <SectionTitle>System check</SectionTitle>
           <Card>
             <p className="text-sm text-charcoal-soft">Checks that each part of the app is reachable. It saves one tiny test file and reads it back. It shows whether secret settings exist, never what they are.</p>
+            <div className="mt-3 flex items-start justify-between gap-3 rounded-2xl bg-ivory-deep/60 px-3 py-2.5" data-testid="cleanup-mode">
+              <div className="min-w-0">
+                <div className="font-medium">Nightly file cleanup</div>
+                <div className="text-sm text-charcoal-soft">{data.cleanupLive
+                  ? "Live: leftover uploads and files no record points to are deleted after 7 days."
+                  : <>Looking only: the nightly run lists leftover files and deletes nothing. To let it delete, set the setting <code>maintenance</code> to <code>{"{\"orphan_cleanup_live\": true}"}</code> after reading a few of its reports.</>}</div>
+              </div>
+              {data.cleanupLive ? <Badge tone="sage">Live</Badge> : <Badge>Looking only</Badge>}
+            </div>
             <Link href="/settings?check=1#system-check" className={buttonClass("secondary", "md", "mt-3")}>{data.checks ? "Run it again" : "Run system check"}</Link>
             <div id="system-check">
               {data.checks && (

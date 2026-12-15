@@ -1,13 +1,13 @@
+import { after } from "next/server";
 import { requireAdmin } from "@/lib/auth";
 import { env } from "@/lib/env";
 import { Badge, Card, CardTitle, EmptyState, Field, Input, Notice, PageHeader, SectionTitle, Select } from "@/components/ui";
-import { accessLog, deactivateExpired, listTeam, ROLE_INFO, ROLES, type AccessEvent } from "@/server/team";
+import { fmtDate, fmtDateTime, todayISO } from "@/lib/time";
+import { accessLog, deactivateExpired, listTeam, ROLE_INFO, ROLES, syncSignInBlocks, type AccessEvent } from "@/server/team";
 import { ActionForm } from "../data/_ui/action-form";
 import { addPerson, resetPassword, saveMember, setActive } from "./actions";
 
 export const metadata = { title: "Team" };
-
-const when = (d: Date) => d.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
 
 export default async function TeamPage() {
   const ctx = await requireAdmin();
@@ -19,8 +19,10 @@ export default async function TeamPage() {
     const log: AccessEvent[] = ctx.canFin ? await accessLog(tx, 40) : [];
     return { team, log, turnedOff };
   });
-  const serviceMissing = env.authMode === "supabase" && !env.supabaseServiceKey;
-  const today = new Date().toISOString().slice(0, 10);
+  const serviceMissing = env.authMode === "supabase" && !env.supabaseSecretKey;
+  const today = todayISO(); // the business's day, not the server's
+  // anyone just turned off by an end date also loses their sign-in (retried by the daily job if this misses)
+  if (turnedOff.length) after(() => syncSignInBlocks().then(() => undefined).catch(() => undefined));
 
   return (
     <div>
@@ -45,7 +47,7 @@ export default async function TeamPage() {
               <div className="mt-2 flex flex-wrap gap-2">
                 <Badge>{info.label}</Badge>
                 <Badge tone={owner || m.can_view_financials ? "blush" : "neutral"}>{owner || m.can_view_financials ? "Can see money" : "No money access"}</Badge>
-                {m.expires_on && <Badge tone="amber">{m.expires_on < today ? `Ended ${m.expires_on}` : `Until ${m.expires_on}`}</Badge>}
+                {m.expires_on && <Badge tone="amber">{m.expires_on < today ? `Ended ${fmtDate(m.expires_on)}` : `Until ${fmtDate(m.expires_on)}`}</Badge>}
               </div>
               <p className="mt-2 text-sm text-charcoal-soft">{info.summary}</p>
 
@@ -53,7 +55,7 @@ export default async function TeamPage() {
                 <div className="mt-3 space-y-2">
                   {!self && (
                     <ActionForm action={setActive} submit={m.active ? "Turn off access now" : "Turn access back on"} pending="Working…" variant={m.active ? "danger" : "secondary"}
-                      confirm={m.active ? `Turn off access for ${m.display_name || m.email}? They will be locked out straight away.` : undefined}>
+                      confirm={m.active ? `Turn off access for ${m.display_name || m.email}? They will be locked out straight away and won't be able to sign in.` : undefined}>
                       <input type="hidden" name="user_id" value={m.user_id} /><input type="hidden" name="active" value={m.active ? "0" : "1"} />
                     </ActionForm>
                   )}
@@ -89,7 +91,7 @@ export default async function TeamPage() {
       {isOwner && (
         <>
           <SectionTitle>Add a person</SectionTitle>
-          {serviceMissing && <div className="mb-3"><Notice tone="rose" title="Not set up yet">SUPABASE_SERVICE_ROLE_KEY is missing in the hosting settings, so new sign-ins can&apos;t be created. See Settings, System check.</Notice></div>}
+          {serviceMissing && <div className="mb-3"><Notice tone="rose" title="Not set up yet">SUPABASE_SECRET_KEY is missing in the hosting settings, so new sign-ins can&apos;t be created. See Settings, System check.</Notice></div>}
           <Card>
             <ActionForm action={addPerson} submit="Add to the team" pending="Adding…" resetOnDone className="space-y-3">
               <Field label="Name"><Input name="name" autoComplete="off" maxLength={80} /></Field>
@@ -122,7 +124,7 @@ export default async function TeamPage() {
           </Card>
         ))}
       </div>
-      <p className="mt-3 text-sm text-charcoal-soft">These limits are enforced by the database itself, not just hidden on screen. Turning someone off takes effect immediately, even if they are signed in.</p>
+      <p className="mt-3 text-sm text-charcoal-soft">These limits are enforced by the database itself, not just hidden on screen. Turning someone off takes effect immediately, even if they are signed in, and also blocks their sign-in. Their name stays on past records.</p>
 
       <SectionTitle>Recent access changes</SectionTitle>
       {!ctx.canFin ? (
@@ -134,7 +136,7 @@ export default async function TeamPage() {
           {log.map((e) => (
             <li key={e.id} className="py-3">
               <div><span className="font-medium">{e.about ?? "Someone"}</span>: {e.what}</div>
-              <div className="text-sm text-charcoal-soft">{when(e.at)} · by {e.who}</div>
+              <div className="text-sm text-charcoal-soft">{fmtDateTime(e.at)} · by {e.who}</div>
             </li>
           ))}
         </ul>

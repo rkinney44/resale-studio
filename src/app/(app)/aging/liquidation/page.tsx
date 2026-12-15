@@ -1,7 +1,7 @@
 import { requireFin } from "@/lib/auth";
 import { fmtCents, parseCents } from "@/lib/money";
 import { Button, Card, CardTitle, EmptyState, Field, Input, LinkButton, Notice, PageHeader, Select } from "@/components/ui";
-import { agedItems, agingSummary, channelFeeList, liquidationScenario, onHandFacets, type ScenarioResult } from "@/server/aging";
+import { agingSummary, channelFeeList, liquidationScenario, onHandFacets, SCENARIO_CAP, scenarioItems, type ScenarioResult } from "@/server/aging";
 
 export const metadata = { title: "Ways to clear inventory" };
 
@@ -18,16 +18,20 @@ const DEFAULTS = [
 export default async function LiquidationPage({ searchParams }: { searchParams: Promise<SP> }) {
   const ctx = await requireFin();
   const sp = await searchParams;
-  const ids = (Array.isArray(sp.item) ? sp.item : sp.item ? [sp.item] : []).filter((x) => UUID.test(x)).slice(0, 500);
+  const tickedAll = (Array.isArray(sp.item) ? sp.item : sp.item ? [sp.item] : []).filter((x) => UUID.test(x));
+  const ids = tickedAll.slice(0, 500);
   const pick = { bucket: one(sp.bucket), category: one(sp.category), brand: one(sp.brand) };
 
-  const { summary, facets, channels, items } = await ctx.db(async (tx) => {
+  const { summary, facets, channels, set } = await ctx.db(async (tx) => {
     const summary = await agingSummary(tx, true);
     const bucket = summary.find((b) => b.key === pick.bucket) ?? null;
-    const items = await agedItems(tx, ids.length ? { ids, limit: 500 } : { bucket, category: pick.category || null, brand: pick.brand || null, limit: 2000 }, true);
-    return { summary, facets: await onHandFacets(tx), channels: await channelFeeList(tx), items };
+    // every item in the chosen set goes into the math (only its cost and price are read); `set.total` is the true size of the set
+    const set = await scenarioItems(tx, ids.length ? { ids } : { bucket, category: pick.category || null, brand: pick.brand || null });
+    return { summary, facets: await onHandFacets(tx), channels: await channelFeeList(tx), set };
   });
+  const items = set.items;
   const scItems = items.map((i) => ({ cost_cents: i.cost_cents ?? null, price_cents: i.price_cents }));
+  const partial = set.total > items.length;
   const whatnot = channels.find((c) => c.key === "whatnot");
 
   const cols = [1, 2, 3].map((n) => {
@@ -77,7 +81,8 @@ export default async function LiquidationPage({ searchParams }: { searchParams: 
           <CardTitle>Which items?</CardTitle>
           {ids.length > 0 ? (
             <>
-              <p className="mt-2 text-charcoal-soft">The {items.length} {items.length === 1 ? "item" : "items"} you ticked.</p>
+              <p className="mt-2 text-charcoal-soft">The {items.length} {items.length === 1 ? "item" : "items"} you ticked{ids.length > items.length ? ` (${ids.length - items.length} of them ${ids.length - items.length === 1 ? "is" : "are"} no longer on hand, so ${ids.length - items.length === 1 ? "it is" : "they are"} left out)` : ""}.</p>
+              {tickedAll.length > ids.length && <p className="mt-1 text-sm text-taupe-deep">Only the first 500 of the {tickedAll.length.toLocaleString("en-US")} ticked items are included here. Choose by age, category or brand instead to cover more.</p>}
               {ids.map((id) => <input key={id} type="hidden" name="item" value={id} />)}
               <div className="mt-2"><LinkButton href="/aging/liquidation" variant="ghost" size="sm">Choose a different set</LinkButton></div>
             </>
@@ -88,7 +93,9 @@ export default async function LiquidationPage({ searchParams }: { searchParams: 
               <Field label="Brand"><Select name="brand" defaultValue={pick.brand}><option value="">Any brand</option>{facets.brands.map((b) => <option key={b} value={b}>{b}</option>)}</Select></Field>
             </div>
           )}
-          <p className="mt-3 text-sm text-charcoal-soft">{items.length.toLocaleString()} {items.length === 1 ? "item" : "items"} · you paid {fmtCents(knownCost)}{unknownCost ? ` for the ${items.length - unknownCost} with a known cost; ${unknownCost} have no cost yet` : ""}{items.length === 2000 ? " · showing the first 2,000" : ""}</p>
+          <p className="mt-3 text-sm text-charcoal-soft">{items.length.toLocaleString()} {items.length === 1 ? "item" : "items"} · you paid {fmtCents(knownCost)}{unknownCost ? ` for the ${items.length - unknownCost} with a known cost; ${unknownCost} have no cost yet` : ""}</p>
+          {partial && <div className="mt-2"><Notice tone="amber" title={`These figures cover ${SCENARIO_CAP.toLocaleString("en-US")} of ${set.total.toLocaleString("en-US")} items`}>That set is larger than this page can work through at once, so the what-ifs below use the {SCENARIO_CAP.toLocaleString("en-US")} that have waited longest. Narrow it by age, category or brand to cover a whole set.</Notice></div>}
+          {(facets.moreBrands || facets.moreCategories) && <p className="mt-2 text-xs text-taupe-deep">The brand and category lists show the first 300 in alphabetical order.</p>}
         </Card>
 
         <div className="mt-4 grid gap-3 lg:grid-cols-3">

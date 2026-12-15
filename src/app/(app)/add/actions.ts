@@ -1,85 +1,133 @@
 "use server";
 import { revalidatePath } from "next/cache";
-import { requireUser } from "@/lib/auth";
+import { can, requireUser } from "@/lib/auth";
 import { run } from "@/lib/action";
 import { classifyScan } from "@/lib/codes";
+import { deleteFile, fileUrl } from "@/lib/storage";
 import { UserError } from "@/server/core";
 import * as inv from "@/server/inventory";
+import * as intake from "@/server/intake";
+import { aiCopyPath, displayCopyPath } from "@/server/photos";
 import type { NewProductDraft } from "../inventory/actions";
 
-export type SinglePayload = {
+type Picked = NonNullable<Awaited<ReturnType<typeof inv.getProductPick>>>;
+
+export type FloorScan =
+  | { kind: "label"; state: "ready" | "in_use" | "unknown"; code: string; label?: string }
+  | { kind: "product"; product: Picked; lastCondition: string | null; onHand: number }
+  | { kind: "new_barcode"; upc: string }
+  | { kind: "bin"; bin: { id: string; code: string } }
+  | { kind: "purchase"; id: string; code: string }
+  | { kind: "other"; message: string };
+
+/**
+ * Any scan on the guided screen. A printed item label starts (or identifies) the item, a tag barcode or product label
+ * fills in everything already known about that product, a bin label sets where things are going, and a purchase label
+ * ties what follows to that purchase.
+ */
+export async function floorScanAction(raw: string) {
+  const ctx = await requireUser();
+  return run<FloorScan>(() => ctx.db(async (tx): Promise<FloorScan> => {
+    const text = String(raw ?? "").slice(0, 120);
+    const c = classifyScan(text);
+    const product = async (id: string | undefined): Promise<FloorScan | null> => {
+      const p = id ? await inv.getProductPick(tx, id) : null;
+      return p ? { kind: "product", product: p, ...(await intake.productPrefill(tx, p.id)) } : null;
+    };
+    if (c.kind === "upc") {
+      const hit = await inv.findProductByUpc(tx, c.value);
+      return hit ? { kind: "product", product: hit, ...(await intake.productPrefill(tx, hit.id)) } : { kind: "new_barcode", upc: c.value };
+    }
+    if (c.kind === "product") {
+      const id = (await tx<{ id: string }[]>`select id from products where product_code = ${c.value}`)[0]?.id;
+      return (await product(id)) ?? { kind: "other", message: "That product label isn't in the system." };
+    }
+    if (c.kind === "location") { const b = await inv.resolveBin(tx, text); return { kind: "bin", bin: { id: b.id, code: b.code } }; }
+    if (c.kind === "lot") {
+      const lot = (await tx<{ id: string; lot_code: string }[]>`select id, lot_code from lot_labels where lot_code = ${c.value}`)[0];
+      return lot ? { kind: "purchase", id: lot.id, code: lot.lot_code } : { kind: "other", message: "That purchase label isn't in the system." };
+    }
+    const hit = await inv.recoveryCheckLabel(tx, text);
+    if (hit.state === "not_item" || !hit.code) return { kind: "other", message: "That isn't an item label, a tag barcode or a bin label." };
+    return { kind: "label", state: hit.state, code: hit.code, label: hit.label };
+  }));
+}
+
+export type FloorPayload = {
+  labelCode: string | null;
   productId?: string | null; newProduct?: NewProductDraft | null; variantId?: string | null; size?: string; color?: string;
-  condition?: string | null; lotId?: string | null; binCode?: string | null;
+  quick?: { name?: string; brand?: string; category?: string; size?: string } | null;
+  condition?: string | null; defects?: string | null; lotId?: string | null; binCode?: string | null;
 };
 
-/** Save one item. Returns its new number and the product (with its sizes and colors) so the next one starts prefilled. */
-export async function addSingleAction(a: SinglePayload) {
+/** The one save of the guided screen. Photos follow separately so a slow upload never holds the item back. */
+export async function floorSaveAction(a: FloorPayload) {
   const ctx = await requireUser();
   const res = await run(() => ctx.db(async (tx) => {
-    const item = await inv.intakeSingle(tx, { ...a, userId: ctx.userId });
-    const product = await inv.getProductPick(tx, item.productId);
-    if (!product) throw new UserError("The product couldn't be saved.");
-    return { id: item.id, code: item.item_code, locationCode: item.locationCode, product };
+    const saved = await intake.floorSave(tx, { ...a, userId: ctx.userId });
+    const product = saved.productId ? await inv.getProductPick(tx, saved.productId) : null;
+    return { ...saved, product };
   }));
-  if (res.ok) revalidatePath("/inventory");
+  if (res.ok) { revalidatePath("/inventory"); revalidatePath("/recovery"); }
   return res;
+}
+
+/** Undo the item just saved. Its photos are removed from storage as well as from the record. */
+export async function undoLastAction(itemId: string) {
+  const ctx = await requireUser();
+  const res = await run(() => ctx.db((tx) => intake.undoLast(tx, String(itemId))));
+  if (res.ok) {
+    for (const p of res.data.photoPaths) {
+      // the original, its display copy (.view.jpg) and its AI copy (.ai.jpg)
+      await deleteFile(p).catch(() => {});
+      await deleteFile(displayCopyPath(p)).catch(() => {});
+      await deleteFile(aiCopyPath(p)).catch(() => {});
+    }
+    revalidatePath("/inventory"); revalidatePath("/recovery");
+  }
+  return res.ok ? { ok: true as const, data: { mode: res.data.mode, itemCode: res.data.itemCode } } : res;
 }
 
 export type BatchPayload = { productId?: string | null; newProduct?: NewProductDraft | null; condition?: string | null; lotId?: string | null; cells: { size: string; color: string; qty: number }[] };
 
-/** Save a whole batch of the same product. Every unit gets its own number; the product is entered once. */
+/**
+ * Save a whole batch of the same product. Every unit gets its own number; the product is entered once.
+ * The batch is recorded, and its labels are printed by batch, so someone else adding items at the same moment
+ * can never end up in this print run.
+ */
 export async function addBatchAction(a: BatchPayload) {
   const ctx = await requireUser();
   const res = await run(() => ctx.db(async (tx) => {
-    const r = await inv.intakeBatch(tx, { ...a, userId: ctx.userId });
+    const r = await intake.intakeBatchTracked(tx, { ...a, userId: ctx.userId });
     const product = await inv.getProductPick(tx, r.productId);
     if (!product) throw new UserError("The product couldn't be saved.");
-    // Item numbers normally come out as one unbroken run. If someone else was adding items at the same moment they can interleave,
-    // so the label link lists each number instead whenever the run has gaps and the list is short enough for a link.
-    const labelsHref = r.contiguous || r.count > 150
-      ? `/labels?from=${r.firstCode}&to=${r.lastCode}`
-      : `/labels?items=${r.codes.join(",")}`;
-    return { count: r.count, firstCode: r.firstCode, lastCode: r.lastCode, contiguous: r.contiguous, ids: r.ids, labelsHref, product };
+    return { count: r.count, firstCode: r.firstCode, lastCode: r.lastCode, contiguous: r.contiguous, ids: r.ids, batchCode: r.batchCode, labelsHref: `/labels?batch=${r.batchCode}`, product };
   }));
   if (res.ok) revalidatePath("/inventory");
   return res;
 }
 
-export type AddScan =
-  | { kind: "product"; product: NonNullable<Awaited<ReturnType<typeof inv.getProductPick>>> }
-  | { kind: "new_barcode"; upc: string }
-  | { kind: "bin"; bin: { id: string; code: string } }
-  | { kind: "purchase"; id: string; code: string }
-  | { kind: "item"; code: string; label: string; unused: boolean }
-  | { kind: "unknown"; message: string };
+// ---------- resolve missing info ----------
 
-/** A scan on the Add Item screen: a tag barcode picks (or starts) the product, a bin label picks the bin, a purchase label picks the purchase. */
-export async function scanForAddAction(raw: string) {
+export type FixCard = intake.MissingItem & { photoUrl: string | null };
+
+/** The next item missing this kind of information (after the given item number, to skip ahead), plus fresh counts. */
+export async function nextMissingAction(kind: string, afterSeq = 0) {
   const ctx = await requireUser();
-  return run<AddScan>(() => ctx.db(async (tx): Promise<AddScan> => {
-    const c = classifyScan(String(raw ?? "").slice(0, 120));
-    if (c.kind === "upc") {
-      const product = await inv.findProductByUpc(tx, c.value);
-      return product ? { kind: "product", product } : { kind: "new_barcode", upc: c.value };
-    }
-    if (c.kind === "product") {
-      const id = (await tx`select id from products where product_code = ${c.value}`)[0]?.id as string | undefined;
-      const product = id ? await inv.getProductPick(tx, id) : null;
-      return product ? { kind: "product", product } : { kind: "unknown", message: "That product label isn't in the system." };
-    }
-    if (c.kind === "location") {
-      const bin = await inv.resolveBin(tx, raw);
-      return { kind: "bin", bin: { id: bin.id, code: bin.code } };
-    }
-    if (c.kind === "lot") {
-      const lot = (await tx`select id, lot_code from lot_labels where lot_code = ${c.value}`)[0];
-      return lot ? { kind: "purchase", id: lot.id, code: lot.lot_code } : { kind: "unknown", message: "That purchase label isn't in the system." };
-    }
-    if (c.kind === "item") {
-      const hit = await inv.recoveryCheckLabel(tx, c.value);
-      if (hit.state === "unknown") return { kind: "unknown", message: `${c.value} isn't in the system yet.` };
-      return { kind: "item", code: c.value, label: hit.label ?? "", unused: hit.state === "ready" };
-    }
-    return { kind: "unknown", message: "Not sure what that code is. You can search for the product instead." };
-  }));
+  return run(async () => {
+    if (!intake.isMissingKind(kind)) throw new UserError("Pick what to fix.");
+    const { item, counts } = await ctx.db(async (tx) => ({ item: await intake.nextMissing(tx, kind, Number(afterSeq) || 0), counts: await intake.missingCounts(tx) }));
+    const card: FixCard | null = item ? { ...item, photoUrl: await fileUrl(item.photo_path) } : null;
+    return { item: card, counts };
+  });
+}
+
+export async function setSizeAction(itemId: string, size: string) {
+  const ctx = await requireUser();
+  const res = await run(async () => {
+    if (!can(ctx, "inventory")) throw new UserError("Your account can look at inventory but can't change it.");
+    await ctx.db((tx) => intake.setItemSize(tx, String(itemId), String(size ?? "")));
+  });
+  if (res.ok) revalidatePath("/inventory");
+  return res;
 }

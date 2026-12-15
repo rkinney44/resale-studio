@@ -1,11 +1,22 @@
 // Heads-up notices. Every notice has a dedupe key, so running a generator twice never repeats one.
 // Restraint is built in: most notices are batched (one per day or week), and at most DAILY_CAP ordinary notices are created per day.
 // These functions need to read purchases and bank lines, so they run either from the scheduled jobs (service access) or as the owner.
-// Notices are visible to the whole team, so none of them contains a money amount.
+// Most notices are visible to the whole team, so none of them contains a money amount. Each notice also has an audience
+// ("all", "finance", "admin") that the database enforces (0270_ops.sql): a floor account cannot read a finance notice at all.
+// This file also holds the scheduled-job runner: a list of isolated steps, each recorded in job_runs.
 import type { Tx } from "@/lib/db";
 import { UserError } from "@/server/core";
-import { agingSummary, businessTz, getSetting, localDay, ON_HAND, setSetting, weekKey } from "@/server/aging";
-import { storageUse } from "@/server/dashboard";
+import { cleanupOrphanUploads } from "@/lib/uploads";
+import { agingSummary, businessDay, getSetting, ON_HAND, setSetting, weekKey } from "@/server/aging";
+import { backupStatus } from "@/server/backup";
+import { reconciliationOpen, storageUse } from "@/server/dashboard";
+import { deliverPending, emailConnected, pushConnected } from "@/server/deliver";
+import { recordHeartbeat } from "@/server/errors";
+import { releaseExpiredHolds } from "@/server/orders";
+import { takeSnapshot } from "@/server/snapshots";
+import { attachDisplayCopy, photosNeedingDisplayCopy, serverDisplayCopy } from "@/server/photos";
+import { getFile } from "@/lib/storage";
+import { deactivateExpired, syncSignInBlocks } from "@/server/team";
 
 export const DAILY_CAP = 6;
 export const PREF_KEYS = ["shipping_deadlines", "sold_elsewhere", "missing_inventory", "unreconciled", "return_deadlines", "capacity", "aged", "low_supplies", "daily_summary", "weekly_summary"] as const;
@@ -33,13 +44,21 @@ export async function savePrefs(tx: Tx, p: Partial<Prefs>): Promise<void> {
   await setSetting(tx, "notifications", Object.fromEntries(PREF_KEYS.map((k) => [k, p[k] ?? cur[k]])));
 }
 
-export type Notice = { kind: string; title: string; body?: string | null; link?: string | null; dedupe_key: string; summary?: boolean };
+export type Audience = "all" | "finance" | "admin";
+export type Notice = {
+  kind: string; title: string; body?: string | null; link?: string | null; dedupe_key: string; summary?: boolean;
+  /** who may read it; enforced by row level security. Default "all". */
+  audience?: Audience;
+  /** time-critical (double-selling risk): stored as notifications.urgent for the delivery side */
+  urgent?: boolean;
+};
+/** The audience each kind of notice is for. Anything not listed is for everyone. */
+export const KIND_AUDIENCE: Record<string, Audience> = { unreconciled: "finance", finance_exceptions: "finance", backup_overdue: "admin", job_failed: "admin" };
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
 type Env = { now: Date; tz: string; day: string; week: string };
-async function envFor(tx: Tx, now: Date): Promise<Env> {
-  const tz = await businessTz(tx);
-  const day = localDay(now, tz);
+export async function envFor(tx: Tx, now: Date): Promise<Env> {
+  const { tz, day } = await businessDay(tx, now);
   return { now, tz, day, week: weekKey(day) };
 }
 
@@ -58,7 +77,7 @@ export async function genShipping(tx: Tx, e: Env): Promise<Notice[]> {
 export async function genSoldElsewhere(tx: Tx, e: Env): Promise<Notice[]> {
   const n = (await tx`select count(*)::int as n from tasks where kind = 'delist' and status = 'open'`)[0].n;
   if (!n) return [];
-  return [{ kind: "sold_elsewhere", title: `${plural(n, "sold item")} still listed somewhere else`, body: "Take those listings down so nothing sells twice.", link: "/work", dedupe_key: `delist-open:${e.day}` }];
+  return [{ kind: "sold_elsewhere", title: `${plural(n, "sold item")} still listed somewhere else`, body: "Take those listings down so nothing sells twice.", link: "/work", dedupe_key: `delist-open:${e.day}`, urgent: true }];
 }
 
 export async function genMissing(tx: Tx, e: Env): Promise<Notice[]> {
@@ -67,10 +86,13 @@ export async function genMissing(tx: Tx, e: Env): Promise<Notice[]> {
   return [{ kind: "missing_inventory", title: `${plural(n, "item")} marked missing`, body: "A quick look on the shelves usually finds them.", link: "/inventory?status=missing", dedupe_key: `missing:${e.week}` }];
 }
 
+/** Finance only: unmatched bank lines, and (when that queue exists) transactions waiting for a person to review. Counts, never amounts. */
 export async function genUnreconciled(tx: Tx, e: Env): Promise<Notice[]> {
-  const n = (await tx`select count(*)::int as n from bank_transactions where matched_kind is null`)[0].n;
-  if (!n) return [];
-  return [{ kind: "unreconciled", title: `${plural(n, "bank line")} waiting to be matched`, body: "Matching them keeps the cash picture right.", link: "/money/bank", dedupe_key: `unrec:${e.week}` }];
+  const r = await reconciliationOpen(tx);
+  const out: Notice[] = [];
+  if (r.bankLines) out.push({ kind: "unreconciled", title: `${plural(r.bankLines, "bank line")} waiting to be matched`, body: "Matching them keeps the cash picture right.", link: "/money/bank", dedupe_key: `unrec:${e.week}`, audience: "finance" });
+  if (r.exceptions) out.push({ kind: "finance_exceptions", title: `${plural(r.exceptions, "transaction")} waiting for you to review`, body: "The app couldn't classify them on its own, so nothing was guessed.", link: "/money/exceptions", dedupe_key: `finexc:${e.week}`, audience: "finance" });
+  return out;
 }
 
 /** Two notices per returnable purchase at most: one inside 7 days, one inside 2 days. Only while items from it are still here. */
@@ -160,9 +182,13 @@ export async function deliver(tx: Tx, notices: Notice[], e: Env): Promise<RunRes
       if ((await tx`select 1 from notifications where dedupe_key = ${n.dedupe_key}`).length) continue;
       if (today >= DAILY_CAP) { skippedByCap++; continue; }
     }
-    const r = await tx`insert into notifications (kind, title, body, link, dedupe_key) values (${n.kind}, ${n.title}, ${n.body ?? null}, ${n.link ?? null}, ${n.dedupe_key})
+    const r = await tx`insert into notifications (kind, title, body, link, dedupe_key, audience)
+                       values (${n.kind}, ${n.title}, ${n.body ?? null}, ${n.link ?? null}, ${n.dedupe_key}, ${n.audience ?? KIND_AUDIENCE[n.kind] ?? "all"})
                        on conflict (dedupe_key) do nothing returning id`;
-    if (r.length) { created++; if (!n.summary) today++; }
+    if (r.length) {
+      created++; if (!n.summary) today++;
+      if (n.urgent) await tx`update notifications set urgent = true where id = ${r[0].id}`;
+    }
   }
   return { created, skippedByCap, candidates: notices.length };
 }
@@ -202,11 +228,126 @@ export async function runIfDue(tx: Tx, now = new Date()): Promise<RunResult | nu
   return { created: d.created + w.created, skippedByCap: d.skippedByCap + w.skippedByCap, candidates: d.candidates + w.candidates };
 }
 
+// ---------- scheduled jobs: isolated steps, each one recorded ----------
+
+export type Service = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
+export type StepResult = { step: string; ok: boolean; ms: number; skipped?: boolean; error?: string; detail?: unknown };
+/** A step returns anything JSON-friendly as its detail, or skip("why") when there was nothing to run. Throwing marks only that step as failed. */
+export type JobStep = { name: string; run: (service: Service, now: Date, soFar: StepResult[]) => Promise<unknown> };
+const SKIPPED = "__skipped__";
+export const skip = (why: string) => ({ [SKIPPED]: why });
+const isSkip = (x: unknown): x is { [SKIPPED]: string } => !!x && typeof x === "object" && SKIPPED in (x as object);
+const short = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 500);
+const jsonSafe = (x: unknown): unknown => { try { return x === undefined ? null : JSON.parse(JSON.stringify(x)); } catch { return null; } };
+
+/** Settings key "maintenance": { orphan_cleanup_live: true } lets the daily cleanup really delete files. Until then it only looks and reports. */
+export async function orphanCleanupLive(tx: Tx): Promise<boolean> {
+  return (await getSetting<{ orphan_cleanup_live?: unknown }>(tx, "maintenance", {})).orphan_cleanup_live === true;
+}
+
+/**
+ * The daily and weekly step lists. Order matters only where noted. Every step runs in its own transaction, so one failing
+ * step cannot undo or stop another. Every outside function is an ordinary import and is called exactly once per run.
+ */
+export function defaultSteps(kind: "daily" | "weekly"): JobStep[] {
+  const notices: JobStep = { name: "notices", run: (svc, now) => svc((tx) => (kind === "daily" ? runDaily(tx, now) : runWeekly(tx, now))) };
+  // after the notices exist, hand them to email/push delivery. It does nothing when no provider is connected.
+  const deliverStep: JobStep = { name: "deliver", run: (svc) => deliverPending(svc) };
+  // "the job really ran, start to finish". Only recorded when every step before it finished.
+  const heartbeat: JobStep = { name: "heartbeat", run: async (svc, _now, soFar) => {
+    const failed = soFar.filter((r) => !r.ok).map((r) => r.step);
+    if (failed.length) return skip(`not recorded, because these steps didn't finish: ${failed.join(", ")}`);
+    await svc((tx) => recordHeartbeat(tx, kind));
+    return { recorded: kind };
+  } };
+  if (kind === "weekly") return [notices, deliverStep, heartbeat];
+  return [
+    notices,
+    { name: "expire-helpers", run: async (svc) => ({ turnedOff: (await svc((tx) => deactivateExpired(tx))).length }) },
+    // after helpers whose end date has passed are turned off, block their sign-ins too (and unblock anyone turned back on)
+    { name: "block-signins", run: async () => { const r = await syncSignInBlocks(); return { blocked: r.blocked.length, unblocked: r.unblocked.length, failed: r.failed.length }; } },
+    { name: "release-holds", run: async (svc) => ({ released: await svc((tx) => releaseExpiredHolds(tx)) }) },
+    { name: "snapshot", run: (svc) => svc(async (tx) => ({ written: await takeSnapshot(tx), day: (await tx`select app.today()::text as d`)[0].d })) },
+    { name: "cleanup-uploads", run: async (svc, now) => {
+        // Looks only (dryRun) until settings.maintenance.orphan_cleanup_live is true. Settings > System check says which.
+        const live = await svc((tx) => orphanCleanupLive(tx));
+        const r = await cleanupOrphanUploads(svc, { now, dryRun: !live });
+        let noticed = 0;
+        if (r.halted || r.errors.length) {
+          // for whoever looks after the app (admin audience), never a floor account
+          noticed = await svc(async (tx) => {
+            const e = await envFor(tx, now);
+            return (await deliver(tx, [{ kind: "admin_cleanup", title: "File cleanup needs a look", body: r.halted ? "The nightly cleanup stopped itself: many stored files have no record. Nothing was deleted." : "The nightly cleanup could not finish. Nothing important was lost.", link: "/notifications/settings", dedupe_key: `cleanup:${e.week}`, audience: "admin" }], e)).created;
+          });
+        }
+        return { live, dryRun: !live, tmpRemoved: r.tmpRemoved, unreferenced: r.unreferenced.length, unreferencedRemoved: r.unreferencedRemoved, halted: r.halted, scanned: r.scanned, errors: r.errors.length, noticed };
+      } },
+    { name: "heic-copies", run: async (svc) => {
+        // HEIC photos saved without a viewable copy (before the server could make one, or when it couldn't): up to 25 a night
+        const waiting = await svc((tx) => photosNeedingDisplayCopy(tx, 25));
+        let made = 0, failed = 0;
+        for (const p of waiting) {
+          let jpeg: Buffer | null = null;
+          try { jpeg = await serverDisplayCopy(await getFile(p.storage_path), p.mime ?? "image/heic"); } catch { jpeg = null; }
+          if (!jpeg) { failed++; continue; }
+          try { await svc((tx) => attachDisplayCopy(tx, p.id, jpeg!)); made++; } catch { failed++; }
+        }
+        return waiting.length ? { waiting: waiting.length, made, failed } : skip("no photos waiting for a viewable copy");
+      } },
+    { name: "backup-check", run: (svc, now) => svc(async (tx) => {
+        const st = await backupStatus(tx, now);
+        let noticed = 0;
+        if (st.nudge) {
+          const e = await envFor(tx, now);
+          const title = st.lastCompleteAt ? "No full backup in the last 7 days" : "No full backup yet";
+          noticed = (await deliver(tx, [{ kind: "backup_overdue", title, body: "A fresh one takes a few minutes from Import & Export, whenever suits you.", link: "/data", dedupe_key: `backup:${e.week}`, audience: "admin" }], e)).created;
+        }
+        return { daysAgo: st.daysAgo ?? null, nudge: !!st.nudge, noticed };
+      }) },
+    deliverStep,
+    { name: "prune-job-log", run: (svc) => svc(async (tx) => ({ removed: (await tx`delete from job_runs where ran_at < now() - interval '90 days'`).count })) },
+    heartbeat,
+  ];
+}
+
+/** Run every step, whatever happens to the others, and write one job_runs row per step. Never throws. */
+export async function runJob(job: string, steps: JobStep[], service: Service, now = new Date()): Promise<StepResult[]> {
+  const runId = crypto.randomUUID();
+  const results: StepResult[] = [];
+  for (const s of steps) {
+    const t0 = Date.now();
+    let r: StepResult;
+    try {
+      const out = await s.run(service, now, [...results]);
+      r = isSkip(out) ? { step: s.name, ok: true, skipped: true, ms: Date.now() - t0, detail: out[SKIPPED] } : { step: s.name, ok: true, ms: Date.now() - t0, detail: jsonSafe(out) };
+    } catch (err) {
+      console.error(`job ${job}: step ${s.name} failed`, err);
+      r = { step: s.name, ok: false, ms: Date.now() - t0, error: short(err) };
+    }
+    results.push(r);
+    try {
+      await service((tx) => tx`insert into job_runs (run_id, job, step, ok, ms, error, detail)
+        values (${runId}, ${job}, ${r.step}, ${r.ok}, ${r.ms}, ${r.error ?? null}, ${tx.json((r.skipped ? { skipped: r.detail } : r.detail ?? null) as never)})`);
+    } catch (err) { console.error(`job ${job}: could not record step ${s.name}`, err); }
+  }
+  return results;
+}
+
+/** The most recent run of a job, one row per step, for the owner's settings page. */
+export async function lastJobRun(tx: Tx, job: string): Promise<{ ranAt: Date; steps: { step: string; ok: boolean; ms: number; error: string | null; skipped: string | null }[] } | null> {
+  const rows = await tx<{ step: string; ok: boolean; ms: number; error: string | null; skipped: string | null; ran_at: Date }[]>`
+    select step, ok, ms, error, case when jsonb_typeof(detail) = 'object' then detail ->> 'skipped' end as skipped, ran_at from job_runs
+    where run_id = (select run_id from job_runs where job = ${job} order by ran_at desc, id desc limit 1) order by id`;
+  return rows.length ? { ranAt: rows[0].ran_at, steps: rows.map((r) => ({ step: r.step, ok: r.ok, ms: r.ms, error: r.error, skipped: r.skipped })) } : null;
+}
+
 /**
  * The scheduled-job entry point, kept free of framework code so it can be tested directly.
  * Rejects when no secret is configured (so an unset secret can never mean "open") and when the bearer token is wrong.
+ * Once authorized, every step runs; the response lists each one. `ok` is false (and the status 500) only when the
+ * notices step itself failed; other failed steps are named in `failed` and raise a quiet note for the owner.
  */
-export async function handleCron(req: Request, kind: "daily" | "weekly", secret: string, runAsService: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>, now = new Date()): Promise<Response> {
+export async function handleCron(req: Request, kind: "daily" | "weekly", secret: string, runAsService: Service, now = new Date(), steps: JobStep[] = defaultSteps(kind)): Promise<Response> {
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   if (!secret) return json(503, { ok: false, error: "Scheduled jobs are not set up: CRON_SECRET is missing." });
   const got = req.headers.get("authorization") ?? "";
@@ -214,27 +355,58 @@ export async function handleCron(req: Request, kind: "daily" | "weekly", secret:
   let diff = got.length ^ want.length;
   for (let i = 0; i < want.length; i++) diff |= (got.charCodeAt(i % Math.max(1, got.length)) || 0) ^ want.charCodeAt(i);
   if (diff !== 0) return json(401, { ok: false, error: "Not authorized." });
-  try {
-    const result = await runAsService((tx) => (kind === "daily" ? runDaily(tx, now) : runWeekly(tx, now)));
-    return json(200, { ok: true, kind, ...result });
-  } catch (err) {
-    console.error(err);
-    return json(500, { ok: false, error: "The job failed. Nothing was sent." });
+
+  const results = await runJob(`cron-${kind}`, steps, runAsService, now);
+  const failed = results.filter((r) => !r.ok).map((r) => r.step);
+  const main = results.find((r) => r.step === "notices");
+  if (failed.length) {
+    // a quiet note for the owner and partners; never thrown, never repeated within a day
+    try {
+      await runAsService(async (tx) => {
+        const e = await envFor(tx, now);
+        await deliver(tx, [{ kind: "job_failed", title: `A background step didn't finish: ${failed.join(", ")}`, body: "Nothing was lost. It will try again on its next run. If this keeps appearing, let whoever looks after the app know.", link: "/notifications/settings", dedupe_key: `job-failed:${kind}:${e.day}`, audience: "admin", summary: true }], e);
+      });
+    } catch (err) { console.error("could not raise the job notice", err); }
   }
+  const body = { kind, ...(main?.ok && main.detail && typeof main.detail === "object" ? (main.detail as object) : {}), failed, steps: results };
+  if (main && !main.ok) return json(500, { ok: false, error: "The job failed. Nothing was sent.", ...body });
+  return json(200, { ok: true, ...body });
+}
+
+/**
+ * The true state of email and phone alerts, for the wording on the Heads Up pages: "not_connected" when no email or push
+ * service has been set up, "connected" when at least one has. Connected means configured; it does not prove a message has ever arrived.
+ */
+export async function deliveryState(): Promise<"not_connected" | "connected"> {
+  return emailConnected() || pushConnected() ? "connected" : "not_connected";
 }
 
 // ---------- inbox ----------
 
 export type Inbox = { id: string; kind: string; title: string; body: string | null; link: string | null; read_at: Date | null; created_at: Date };
-/** People who can't see money don't get the bank-matching notice in their list. */
-export async function inbox(tx: Tx, a: { canFin: boolean; limit?: number }): Promise<{ rows: Inbox[]; unread: number }> {
-  const hide = a.canFin ? tx`` : tx`and kind <> 'unreconciled'`;
-  const rows = await tx<Inbox[]>`select id, kind, title, body, link, read_at, created_at from notifications where true ${hide} order by created_at desc limit ${a.limit ?? 100}`;
-  const unread = (await tx`select count(*)::int as n from notifications where read_at is null ${hide}`)[0].n as number;
-  return { rows, unread };
+export const INBOX_PAGE = 30;
+/**
+ * One page of notices, newest first, with the totals for the whole inbox.
+ * Who sees what is decided by the database (notifications.audience and its row level security policy), not by this query:
+ * a floor account never receives a finance or admin notice, whatever is asked for here. `canFin` is kept for older callers and is not used.
+ * `before` is the cursor returned as `next` by the previous page.
+ */
+export async function inbox(tx: Tx, a: { canFin?: boolean; limit?: number; before?: string | null; unreadOnly?: boolean }): Promise<{ rows: Inbox[]; unread: number; total: number; next: string | null }> {
+  const lim = Math.min(Math.max(a.limit ?? INBOX_PAGE, 1), 200);
+  const m = /^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)\|([0-9a-f-]{36})$/i.exec(a.before ?? "");
+  const cur = m ? tx`and (created_at, id) < (${m[1]}::timestamptz, ${m[2]}::uuid)` : tx``;
+  const only = a.unreadOnly ? tx`and read_at is null` : tx``;
+  const page = await tx<(Inbox & { cur: string })[]>`
+    select id, kind, title, body, link, read_at, created_at, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cur
+    from notifications where true ${only} ${cur} order by created_at desc, id desc limit ${lim + 1}`;
+  const rows = page.slice(0, lim), last = rows[rows.length - 1];
+  const c = (await tx`select count(*)::int as total, count(*) filter (where read_at is null)::int as unread from notifications`)[0];
+  return { rows: rows.map((r) => ({ id: r.id, kind: r.kind, title: r.title, body: r.body, link: r.link, read_at: r.read_at, created_at: r.created_at })), unread: c.unread as number, total: (a.unreadOnly ? c.unread : c.total) as number, next: page.length > lim && last ? `${last.cur}|${last.id}` : null };
 }
-export async function unreadCount(tx: Tx, canFin: boolean): Promise<number> {
-  return (await tx`select count(*)::int as n from notifications where read_at is null ${canFin ? tx`` : tx`and kind <> 'unreconciled'`}`)[0].n as number;
+/** The second argument is no longer used (the database decides who sees what); it stays so older callers keep compiling. */
+export async function unreadCount(tx: Tx, canFin?: boolean): Promise<number> {
+  void canFin;
+  return (await tx`select count(*)::int as n from notifications where read_at is null`)[0].n as number;
 }
 export async function markRead(tx: Tx, id: string): Promise<void> { await tx`update notifications set read_at = now() where id = ${id} and read_at is null`; }
 export async function markAllRead(tx: Tx): Promise<number> { return (await tx`update notifications set read_at = now() where read_at is null`).count; }
@@ -242,7 +414,9 @@ export async function markAllRead(tx: Tx): Promise<number> { return (await tx`up
 // ---------- supplies ----------
 
 export type Supply = { id: string; name: string; on_hand: number; low_at: number; unit: string };
-export async function listSupplies(tx: Tx): Promise<Supply[]> { return tx<Supply[]>`select id, name, on_hand, low_at, unit from supplies order by name`; }
+export const SUPPLY_CAP = 300;
+export async function listSupplies(tx: Tx): Promise<Supply[]> { return tx<Supply[]>`select id, name, on_hand, low_at, unit from supplies order by name, id limit ${SUPPLY_CAP}`; }
+export async function suppliesTotal(tx: Tx): Promise<number> { return (await tx`select count(*)::int as n from supplies`)[0].n as number; }
 export async function saveSupply(tx: Tx, s: { id?: string | null; name: string; onHand: number; lowAt: number; unit?: string | null }): Promise<string> {
   const name = s.name.trim();
   if (!name) throw new UserError("Give the supply a name, like \"Poly mailers 10x13\".");

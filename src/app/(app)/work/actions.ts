@@ -1,7 +1,7 @@
 "use server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireUser } from "@/lib/auth";
+import { requireAdmin, requireUser } from "@/lib/auth";
 import { run } from "@/lib/action";
 import { UserError } from "@/server/core";
 import * as tasks from "@/server/tasks";
@@ -31,6 +31,18 @@ export async function entryAction(_prev: FormResult | null, fd: FormData): Promi
     await ctx.db((tx) => tasks.markEntry(tx, { id, userId: ctx.userId, key, state: op === "done" ? "done" : "skipped" }));
     revalidatePath("/work/run");
   });
+}
+
+/** The owner's own minutes per kind of work. Blank goes back to the default. */
+export async function saveMinutesAction(_prev: FormResult | null, fd: FormData): Promise<FormResult> {
+  const ctx = await requireAdmin();
+  const r = await run(async () => {
+    const raw = Object.fromEntries(Object.keys(tasks.DEFAULT_MINUTES).map((k) => [k, fd.get("op") === "reset" ? "" : String(fd.get(k) ?? "")]));
+    await ctx.db((tx) => tasks.saveMinutes(tx, raw));
+    return fd.get("op") === "reset" ? "Back to the starting minutes." : "Saved. Time estimates everywhere use these now.";
+  });
+  revalidatePath("/work"); revalidatePath("/work/minutes"); revalidatePath("/");
+  return r;
 }
 
 export async function addTodoAction(_prev: FormResult | null, fd: FormData): Promise<FormResult> {

@@ -23,9 +23,15 @@ export type Ctx = {
 const COOKIE = "rs_session";
 const secret = () => new TextEncoder().encode(env.authSecret || "dev-only-secret-change-me");
 
+/**
+ * Server-side Supabase client bound to this request's cookies, following Supabase's current Next.js guidance
+ * (https://supabase.com/docs/guides/auth/server-side/creating-a-client, read 2026-12-15): publishable key,
+ * getAll/setAll cookie handling, and the write is ignored inside a Server Component because src/proxy.ts refreshes
+ * the session cookies on every request.
+ */
 export async function supabaseServer() {
   const store = await cookies();
-  return createServerClient(env.supabaseUrl, env.supabaseAnonKey, {
+  return createServerClient(env.supabaseUrl, env.supabasePublishableKey, {
     cookies: {
       getAll: () => store.getAll(),
       setAll: (list) => { try { list.forEach(({ name, value, options }) => store.set(name, value, options)); } catch { /* called from a Server Component: the proxy refreshes cookies */ } },
@@ -43,14 +49,19 @@ export const getSessionUser = cache(async (): Promise<{ id: string; email: strin
       return { id: String(payload.sub), email: (payload.email as string) ?? null };
     } catch { return null; }
   }
+  // getClaims() verifies the access token's signature (locally with the project's public signing keys, or by asking
+  // the auth server when the project still signs with a shared secret). The cookie alone is never trusted.
   const supabase = await supabaseServer();
-  const { data } = await supabase.auth.getUser(); // verified against the auth server, not just read from the cookie
-  return data.user ? { id: data.user.id, email: data.user.email ?? null } : null;
+  const { data, error } = await supabase.auth.getClaims();
+  const claims = data?.claims;
+  if (error || !claims?.sub) return null;
+  return { id: String(claims.sub), email: typeof claims.email === "string" ? claims.email : null };
 });
 
 export async function signIn(email: string, password: string): Promise<string | null> {
   if (env.authMode === "local") {
-    const rows = await asService((tx) => tx`select id, email from auth.users where lower(email) = lower(${email}) and encrypted_password = crypt(${password}, encrypted_password)`);
+    const rows = await asService((tx) => tx`select id, email from auth.users where lower(email) = lower(${email}) and encrypted_password = crypt(${password}, encrypted_password)
+                                             and (banned_until is null or banned_until <= now())`);
     if (!rows.length) return "That email and password don't match.";
     const token = await new SignJWT({ email: rows[0].email }).setProtectedHeader({ alg: "HS256" }).setSubject(rows[0].id).setExpirationTime("30d").sign(secret());
     (await cookies()).set(COOKIE, token, { httpOnly: true, sameSite: "lax", secure: false, path: "/", maxAge: 60 * 60 * 24 * 30 });
@@ -59,6 +70,42 @@ export async function signIn(email: string, password: string): Promise<string | 
   const supabase = await supabaseServer();
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   return error ? "That email and password don't match." : null;
+}
+
+/**
+ * Ask for a password reset email. Always resolves the same way whether or not the address has an account, so the
+ * sign-in page never reveals who is on the team. Returns false only when reset email is not available here.
+ */
+export async function requestPasswordReset(email: string, origin: string): Promise<boolean> {
+  if (env.authMode === "local") return false; // the development sign-in has no email
+  const supabase = await supabaseServer();
+  const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: `${origin}/reset-password` });
+  if (error) console.error("password reset request failed:", error.message); // rate limit or email not set up; never shown to the visitor
+  return true;
+}
+
+/**
+ * Finish a password reset from an emailed link, then leave the person signed in.
+ * `tokenHash` is the documented server-side form (the email template links to /reset-password?token_hash=...&type=recovery
+ * and the server calls verifyOtp); `code` is the default link's form, which only works in the browser that asked.
+ * Source: https://supabase.com/docs/guides/auth/passwords and /docs/guides/auth/auth-email-templates, read 2026-12-15.
+ */
+export async function completePasswordReset(a: { tokenHash?: string; code?: string; password: string }): Promise<string | null> {
+  if (env.authMode === "local") return "Password reset by email isn't available in development mode.";
+  const supabase = await supabaseServer();
+  if (a.tokenHash) {
+    const { error } = await supabase.auth.verifyOtp({ type: "recovery", token_hash: a.tokenHash });
+    if (error) return "That reset link has expired or was already used. Ask for a new one from the sign-in page.";
+  } else if (a.code) {
+    const { error } = await supabase.auth.exchangeCodeForSession(a.code);
+    if (error) return "That reset link has expired, was already used, or was opened in a different browser than the one that asked for it. Ask for a new one from the sign-in page.";
+  } else {
+    const { data } = await supabase.auth.getClaims();
+    if (!data?.claims?.sub) return "That reset link isn't complete. Ask for a new one from the sign-in page.";
+  }
+  const { error } = await supabase.auth.updateUser({ password: a.password });
+  if (error) return /same|different/i.test(error.message) ? "Choose a password that's different from your old one." : `The password couldn't be changed: ${error.message}`;
+  return null;
 }
 
 export async function signOut() {
@@ -73,7 +120,8 @@ export const getCtx = cache(async (): Promise<Ctx | null> => {
   if (!user) return null;
   const db = <T,>(fn: (tx: Tx) => Promise<T>) => asUser(user.id, fn);
   const profile = await db(async (tx) => {
-    await tx`select app.bootstrap_owner(${user.email}, ${user.email?.split("@")[0] ?? ""})`;
+    // Nobody becomes a team member by signing in. The first owner is created by scripts/provision-owner.mjs; everyone
+    // else is added by an owner on the Team screen. A sign-in with no team row gets the "not invited" page.
     const rows = await tx<Profile[]>`select user_id, email, display_name, role, can_view_financials, active from profiles where user_id = ${user.id}`;
     setTz((await tx`select app.tz() as tz`)[0]?.tz); // every date on this request follows the owner's time zone setting
     return rows[0] ?? null;

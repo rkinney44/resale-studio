@@ -1,0 +1,88 @@
+{
+  "migrations": [
+    {
+      "filename": "0001_schema.sql",
+      "checksum": "732e5091053b002d78e181a550d3946235a49400b75cce286372d7320332d03d"
+    },
+    {
+      "filename": "0002_security.sql",
+      "checksum": "fb1be00d38ae2b4feff571349b7be5fd371f5a0f7fbbb4340070a84934fc211f"
+    },
+    {
+      "filename": "0003_seed.sql",
+      "checksum": "629b9f83b6643bc01f6655b5df2d77b1da2f8c7de5ddff3d11f9c1105a659a21"
+    },
+    {
+      "filename": "0004_reporting.sql",
+      "checksum": "906cf95761658192bad854e05e7cee80a2a70576fc1bb3e35eb1926bd4fcd149"
+    },
+    {
+      "filename": "0110_inventory.sql",
+      "checksum": "0b40d39db444a04e5da4ddba3fbe9690cec858ff758dd285671718cf3f9c2326"
+    },
+    {
+      "filename": "0130_money.sql",
+      "checksum": "47b012ce62a0ab09fb168b4466ddeb50506c488d102f987a61342e2f875c22fa"
+    },
+    {
+      "filename": "0140_selling.sql",
+      "checksum": "7e1c89d9d6d7d2dbc181019a3f84caf6de83127a7f41e90e689d16e12f1889d3"
+    },
+    {
+      "filename": "0150_whatnot.sql",
+      "checksum": "6aa933ba119d819ce65f2c68db2dc38a5542435e4a3483f1ce6a6cca9583b6d2"
+    },
+    {
+      "filename": "0160_ops.sql",
+      "checksum": "13b7a1596a7bb4bc94c7a22ac4097392a2cf61b43914bbcc3dab534dfb76f54b"
+    },
+    {
+      "filename": "0170_admin.sql",
+      "checksum": "0d3d027fc99a0f33f5edd975a38f1f1383c23722bf56ca15ed3b785179a91258"
+    },
+    {
+      "filename": "0210_ledger.sql",
+      "checksum": "ac6d0bfaf4cb4ecd0b73b3b6031793707389b67f2e7238fc0b761684f3d1765a"
+    },
+    {
+      "filename": "0220_infra.sql",
+      "checksum": "c1d01d25748c95f138364bc8063f0d4a22262849579c3734c2306d9da78ddb9f"
+    },
+    {
+      "filename": "0230_floor.sql",
+      "checksum": "3568f1bc4f8869f776ddf97d92f2d5041e6ff8c49774a3991958588f1b7a0ea6"
+    },
+    {
+      "filename": "0240_selling.sql",
+      "checksum": "80dccdc771e982a34832e198f9873a48013b28590e7efaae2f8e30425607ad68"
+    },
+    {
+      "filename": "0250_mobile_ai.sql",
+      "checksum": "28fd07f7292609dfe35129e0affd4bd759c3d5261ce5d04334cc4614c332e217"
+    },
+    {
+      "filename": "0260_backup.sql",
+      "checksum": "99b32ff1ee6f455c630a360c8b9c6a4a156a76906bcb501d6faf185cf5fa65fd"
+    },
+    {
+      "filename": "0270_ops.sql",
+      "checksum": "59e5fc925c7dca9d71db24668809d80d47b0c935e1f274d10a7c80df6be338c0"
+    },
+    {
+      "filename": "0280_whatnot.sql",
+      "checksum": "906d00f8f1865dfba765fbae188d8bd3d6e10400a0f75a531e2182ebfef24214"
+    },
+    {
+      "filename": "0900_rls_performance.sql",
+      "checksum": "070c59d31a6c18ed299f589cc47e702097e108a5cd4db65886eb1fab740543b3"
+    },
+    {
+      "filename": "0910_integration.sql",
+      "checksum": "27f24d0e9b7613b818e59e2a217298a9ba21d74bdc174477b74158e20442d899"
+    },
+    {
+      "filename": "0920_integration2.sql",
+      "checksum": "b358bc12e0f5da9ad820a0455d4edaeaf5d15ab0bf997853f1b791bc70ebded3"
+    }
+  ]
+}

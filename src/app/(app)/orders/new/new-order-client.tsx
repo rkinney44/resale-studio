@@ -6,7 +6,7 @@ import { Button, Card, CardTitle, Field, Input, Select, Textarea, Thumb } from "
 import { createOrderAction, lookupItemAction } from "../actions";
 import { alarm, chime } from "../_components/client";
 
-type Line = { itemId: string; itemCode: string; name: string; photoUrl: string | null; location: string | null; price: string; held: boolean };
+type Line = { itemId: string; itemCode: string; name: string; photoUrl: string | null; location: string | null; price: string; holdText: string | null; anyway: boolean; why: string };
 
 export function NewOrderClient({ channels }: { channels: { id: string; name: string }[] }) {
   const router = useRouter();
@@ -25,18 +25,20 @@ export function NewOrderClient({ channels }: { channels: { id: string; name: str
     if (lines.some((l) => l.itemId === it.id)) { setScanMsg({ ok: false, text: `${it.item_code} is already in this order.` }); return; }
     chime();
     setLines((ls) => [...ls, { itemId: it.id, itemCode: it.item_code, name: it.display_name, photoUrl: it.photoUrl, location: it.location_code,
-      price: it.listed_price_cents != null ? (it.listed_price_cents / 100).toFixed(2) : "", held: it.status === "reserved" }]);
-    setScanMsg({ ok: true, text: `Added ${it.item_code}. Scan the next one, or fill in the order below.` });
+      price: it.listed_price_cents != null ? (it.listed_price_cents / 100).toFixed(2) : "", holdText: it.holdText, anyway: false, why: "" }]);
+    if (it.holdText) { alarm(); setScanMsg({ ok: false, text: `${it.item_code} is on hold: ${it.holdText}. It's in the list below, but it can't be sold unless you choose "Sell it anyway" and say why. Or remove it from this order.` }); }
+    else setScanMsg({ ok: true, text: `Added ${it.item_code}. Scan the next one, or fill in the order below.` });
   }
 
   function submit(e: React.FormEvent) {
     e.preventDefault(); setError(null);
     if (!lines.length) { setError("Scan at least one item for this order."); return; }
-    let shipIso = "";
-    if (shipBy) { const [y, m, d] = shipBy.split("-").map(Number); shipIso = new Date(y, m - 1, d, 23, 59).toISOString(); } // end of that day, her time
+    const stuck = lines.find((l) => l.holdText && !(l.anyway && l.why.trim().length >= 2));
+    if (stuck) { setError(`${stuck.itemCode} is on hold. Choose "Sell it anyway" and say why, or remove it from this order.`); return; }
     start(async () => {
-      const r = await createOrderAction({ channelId, externalOrderId: orderNo, buyer, shipBy: shipIso, packingNotes: notes, shippingCharged: shipping,
-        lines: lines.map((l) => ({ itemId: l.itemId, itemCode: l.itemCode, price: l.price })) });
+      // the ship-by day is sent as a plain date; the server reads it as the end of that day in the business time zone
+      const r = await createOrderAction({ channelId, externalOrderId: orderNo, buyer, shipBy, packingNotes: notes, shippingCharged: shipping,
+        lines: lines.map((l) => ({ itemId: l.itemId, itemCode: l.itemCode, price: l.price, overrideReason: l.holdText && l.anyway ? l.why : "" })) });
       if (!r.ok) { setError(r.error); return; }
       router.push(`/orders/${r.data.orderId}`);
     });
@@ -51,11 +53,11 @@ export function NewOrderClient({ channels }: { channels: { id: string; name: str
         {lines.length === 0 ? <p className="mt-3 text-sm text-charcoal-soft">Nothing scanned yet. Each item you scan becomes one line of the order.</p> : (
           <ul className="mt-3 space-y-3">
             {lines.map((l, n) => (
-              <li key={l.itemId} className="flex items-center gap-3">
+              <li key={l.itemId} className="flex flex-wrap items-center gap-3">
                 <Thumb src={l.photoUrl} alt={l.name} className="h-16 w-16 shrink-0" />
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-medium">{l.name}</div>
-                  <div className="text-sm text-charcoal-soft">{l.itemCode}{l.location ? ` · shelf/bin ${l.location}` : ""}{l.held ? " · on hold" : ""}</div>
+                  <div className="text-sm text-charcoal-soft">{l.itemCode}{l.location ? ` · shelf/bin ${l.location}` : ""}</div>
                   <button type="button" className="text-sm underline" onClick={() => setLines((ls) => ls.filter((x) => x.itemId !== l.itemId))}>Remove</button>
                 </div>
                 <label className="w-28 shrink-0">
@@ -63,6 +65,21 @@ export function NewOrderClient({ channels }: { channels: { id: string; name: str
                   <Input value={l.price} inputMode="decimal" placeholder="0.00" aria-label={`Price ${l.itemCode} sold for`} required
                     onChange={(e) => setLines((ls) => ls.map((x, i) => (i === n ? { ...x, price: e.target.value } : x)))} />
                 </label>
+                {l.holdText && (
+                  <div className="w-full space-y-2 rounded-2xl border-2 border-amber bg-amber-soft p-3 text-[#8a6420]">
+                    <p className="font-semibold">On hold: {l.holdText}</p>
+                    <p className="text-sm">A held item isn&apos;t sold unless you say so here.</p>
+                    <label className="flex min-h-11 items-center gap-3">
+                      <input type="checkbox" className="h-5 w-5" checked={l.anyway} onChange={(e) => setLines((ls) => ls.map((x, i) => (i === n ? { ...x, anyway: e.target.checked } : x)))} />
+                      <span className="font-medium">Sell it anyway</span>
+                    </label>
+                    {l.anyway && (
+                      <Field label="Why is it OK to sell?" hint="Kept with the hold's history and on the order.">
+                        <Input value={l.why} required minLength={2} maxLength={200} onChange={(e) => setLines((ls) => ls.map((x, i) => (i === n ? { ...x, why: e.target.value } : x)))} />
+                      </Field>
+                    )}
+                  </div>
+                )}
               </li>
             ))}
           </ul>

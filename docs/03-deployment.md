@@ -1,316 +1,338 @@
-# Deployment and maintenance
+# Deployment runbook
 
-For Rob. This is the first deployment, step by step, then routine maintenance.
+For Rob. First deployment, in order, then routine maintenance.
 
-**Status: nothing in this document has been run.** No Supabase project, Vercel project or GitHub repository exists yet. The app has only run on a local computer with stand-ins for Supabase sign-in and Supabase storage. Every step below is **Built, not yet run** until you do it. Section 9 is the checklist that turns those into Tested.
+**Status: Built, not yet run.** No Supabase project, Vercel project, GitHub repository, email service or push key existed when this was written. Every script below was run against a local Postgres 16 database only (see the table in section 12). Nothing here has touched a real service. Section 11 is the checklist that changes that.
+
+What you do yourself, because it needs your identity: create the accounts and projects, paste values, run four commands, click two settings. Everything else is scripted.
 
 Rules for the whole process:
 
 - Never paste a key, token, password or connection string into chat, email, a ticket or a screenshot. Never commit one.
-- Real values go in two places only: Vercel's Environment Variables, and a `.env.local` file on your own computer (git ignores it).
-- Dashboards change their labels. Where this guide names a button, follow the dashboard's current wording if it differs.
-- Plan limits and prices are not stated here unless a source and date are given. For anything else: check current terms.
+- Secrets go in three places only: Vercel's Environment Variables, GitHub environment secrets (one value, for the optional migrate workflow), and your own shell for the length of one command.
+- The scripts read secrets from the environment, never from arguments, and never print them.
+- Dashboards rename things. Where a label here differs from what you see, follow the dashboard.
+- Prices and plan limits: check current terms. Where this page states one, the source and the date read are given.
 
-## What you will end up with
+## What you end up with
 
 | Piece | Count | Purpose |
 |---|---|---|
-| Supabase organization | 1, separate from other work | Keeps this business's data and billing apart |
-| Supabase projects | 2: production and development | Real records, and a safe place to try things |
-| GitHub repository | 1, private | Source code |
-| Vercel project | 1 | Hosts the app. Production uses the production database. Previews use the development database. |
+| Supabase organization | 1, separate from other work | This business's data and billing, apart from everything else |
+| Supabase projects | 2: production and development | Real records, and a place to try things. They never share data. |
+| GitHub repository | 1, private | Source code, CI |
+| Vercel project | 1 | Production uses the production project. Preview and Development use the development project. |
 
 ## 1. Create the Supabase organization and two projects
 
-1. Sign in to the Supabase dashboard.
-2. Create a new organization for this business. Do not reuse an organization that holds other projects.
-3. Pick a plan. Check current terms. One thing to decide now: backups. See [09 Backup and recovery](09-backup-and-recovery.md), which cites Supabase's backup page.
-4. Create project one, named for production (for example `resale-studio-prod`). Choose a region near the business. Generate a strong database password and save it in a password manager.
-5. Create project two, named for development (for example `resale-studio-dev`), with a different database password.
-6. In each project, open Authentication settings and turn off public sign-ups ("Allow new users to sign up" or the current equivalent). The app has no sign-up page, and people are added by the owner. This closes the door on strangers creating a sign-in. Not verified here: whether this setting affects the app's own "Add a person" (it uses the admin API with the service role key). Check it in step 9.
+1. In the Supabase dashboard, create a new organization for this business.
+2. Choose a plan (check current terms). Backups depend on it: see [09 Backup and recovery](09-backup-and-recovery.md).
+3. Create the **production** project (for example `resale-studio-prod`). Pick a region near the business. Generate a strong database password and keep it in a password manager.
+4. Create the **development** project (for example `resale-studio-dev`) with a different password.
+5. For each project, note its **project ref**: the short id in its address, `https://<project-ref>.supabase.co`.
+6. For each project, open **Settings, API Keys** and create (or copy) a **publishable key** (`sb_publishable_...`) and a **secret key** (`sb_secret_...`). Do not use the legacy `anon` and `service_role` keys.
 
-## 2. Apply the database migrations, in order
+Why the new keys: Supabase's API keys page says the publishable key is the low-privilege key that is safe to expose, the secret key is for backends only and bypasses row level security, a secret key does not work in a browser, and "Supabase is deprecating the `anon` and `service_role` keys in early 2027" (https://supabase.com/docs/guides/api/api-keys, read 2026-12-15). The same page says the legacy keys stay valid until you disable them in Settings, API Keys. Once step 11 passes, disable them there.
 
-Do this for **both** projects. Start with development.
+## 2. Create the GitHub repository and push
 
-The files, in the order they must run:
-
-| # | File | What it adds |
-|---|---|---|
-| 1 | `supabase/migrations/0001_schema.sql` | Tables, item numbering, audit triggers |
-| 2 | `supabase/migrations/0002_security.sql` | Row level security, roles, first-owner rule |
-| 3 | `supabase/migrations/0003_seed.sql` | Starting places to sell and default settings |
-| 4 | `supabase/migrations/0004_reporting.sql` | Profit view and item view |
-| 5 | `supabase/migrations/0110_inventory.sql` | Search indexes and functions |
-| 6 | `supabase/migrations/0130_money.sql` | Cost review table |
-| 7 | `supabase/migrations/0140_selling.sql` | Quantity listings, take-down function |
-| 8 | `supabase/migrations/0150_whatnot.sql` | Show planned price |
-| 9 | `supabase/migrations/0160_ops.sql` | To-do data column |
-| 10 | `supabase/migrations/0170_admin.sql` | Import rollback, end dates, last-owner guard |
-| 11 | `supabase/migrations/0900_rls_performance.sql` | Security checks evaluated once per query |
-| 12 | `supabase/migrations/0910_integration.sql` | Business time zone, exact end-date expiry |
-| then | `supabase/storage.sql` | The private file bucket. Not a migration. Run once per project. |
-
-File name order is the correct order. `0900` must run after every file that adds policies, and `0910` after `0900`.
-
-### Option A: psql (recommended)
-
-Supabase's connection guide says migrations should use the direct connection, and that an IPv4-only network should use the session pooler instead (https://supabase.com/docs/guides/database/connecting-to-postgres, read 2026-12-15, page copy dated 2026-12-14).
-
-1. In the project, click **Connect** at the top of the page. Copy the **Direct connection** string (port 5432). If your network cannot reach it, copy the **Session pooler** string (port 5432) instead. Do not use the transaction pooler (port 6543) for this.
-2. Put the password into the string. Keep it in a shell variable so it does not land in files:
-
-   ```bash
-   read -s DBURL        # paste the full connection string, press Enter
-   export DBURL
-   ```
-
-3. From the project folder, run every migration in order, stopping on the first error:
-
-   ```bash
-   for f in supabase/migrations/*.sql; do
-     echo "== $f"
-     psql "$DBURL" -v ON_ERROR_STOP=1 -q -f "$f" || break
-   done
-   psql "$DBURL" -v ON_ERROR_STOP=1 -q -f supabase/storage.sql
-   ```
-
-4. Close the terminal when done so the variable is gone.
-
-### Option B: the Supabase SQL Editor
-
-1. Open **SQL Editor** in the project.
-2. Open the first file from the table above on your computer, copy all of it, paste, and run.
-3. Confirm it reports success before going on. If one fails, stop and fix it. Do not skip ahead.
-4. Repeat for each file in the table, in order, then `supabase/storage.sql`.
-
-### Check the result (either option)
-
-Run these in the SQL Editor:
-
-```sql
--- expect 10 rows (Whatnot, eBay, ... Vinted)
-select key, name from channels order by sort;
-
--- expect zero rows: every table has row level security on
-select tablename from pg_tables where schemaname = 'public' and not rowsecurity;
-
--- expect public = false
-select id, public from storage.buckets where id = 'private';
-
--- expect zero rows that mention the bucket
-select policyname from pg_policies where schemaname = 'storage' and tablename = 'objects';
-
--- expect zero rows: nothing granted to anonymous visitors
-select table_name, privilege_type from information_schema.role_table_grants
-where grantee = 'anon' and table_schema = 'public';
+```bash
+git status --short
+git check-ignore .env.local        # must print .env.local
+git add -A && git commit -m "Resale Studio"
 ```
 
-### Things that could differ on Supabase (never run there)
+Create a **private** repository on GitHub (no README, no license), then:
 
-| Risk | Why | If it fails |
-|---|---|---|
-| `pg_trgm` index creation in `0110` | The migration expects the extension's schema to be on the search path. That was confirmed on local Postgres only. | Enable `pg_trgm` under Database, Extensions, then rerun `0110`. |
-| The anon grant check returns rows | Supabase sets its own default privileges for new tables. The migrations revoke them, but this was not run on Supabase. | Run `revoke all on all tables in schema public from anon;` and recheck. Row level security still blocks anonymous reads, but fix it anyway. |
-| Any other error | Every migration ran only on local Postgres 16. | Stop. Note the file and the message. Do not continue to later files. |
+```bash
+git remote add origin <the address GitHub shows>
+git push -u origin main
+```
 
-## 3. Create Kaitlyn's sign-in before anyone opens the site
+The push starts `.github/workflows/ci.yml` (section 9). It needs no secrets.
 
-**The bootstrap rule** (migration `0002`, function `app.bootstrap_owner`): when the team is empty, the first person who signs in becomes the owner, with money access. After that, a signed-in person who is not on the team gets a "not invited" page and no data. Only the owner adds people.
+## 3. Apply the database to both projects
 
-So the first sign-in must be Kaitlyn's, and it must happen before the address is shared.
+Do development first, then production.
 
-1. In the **production** project open **Authentication**, then **Users**.
-2. Add a user with Kaitlyn's email and a strong temporary password. Mark the email as confirmed ("Auto confirm user" or the current equivalent) so no confirmation email is needed.
-3. Do not create any other user yet.
-4. After deployment (step 7), Kaitlyn signs in first. She becomes the owner. Then she changes her password under More, Settings, **Change my password**.
-5. Confirm it in the SQL Editor: `select email, role, active from profiles;` should show one row, role `owner`.
+1. In the project, click **Connect**. Copy the **Direct connection** string. If your network has no IPv6, copy the **Session pooler** string (port 5432). Not the transaction pooler (port 6543). Source: https://supabase.com/docs/guides/database/connecting-to-postgres, read 2026-12-15.
+2. Put it in your shell without it landing in a file or your history, then run the migration command:
 
-If the wrong person became owner: do not try to delete the row with SQL. The database refuses to remove the only owner. Instead, sign in as that person, open More, Team, add Kaitlyn with the role Owner, then have Kaitlyn sign in and turn the other person off.
+```bash
+read -rs DATABASE_URL && export DATABASE_URL     # paste the string, with the password filled in, then Enter
+npm ci
+npm run migrate -- --dry-run                     # lists what would run; changes nothing
+npm run migrate                                  # command 1
+```
 
-Repeat with your own test email in the **development** project.
+What `npm run migrate` does (`scripts/migrate.mjs`):
 
-## 4. Environment variables
+- applies every file in `supabase/migrations/` in file name order, each in its own transaction with its record;
+- records each in `public.schema_migrations` (file name, checksum, time);
+- stops before touching anything if a file that already ran has been edited, and names the file;
+- then runs `supabase/post-migrate.sql` (removes every permission from anonymous visitors, keeps owner provisioning private), re-runs the repeatable policy file when something new was applied, and creates the private file bucket (`supabase/storage.sql`).
 
-`.env.example` lists every variable with comments. `src/lib/env.ts` is where the app reads them.
+Expected last line: `Done: N migration(s) applied. N recorded in total.` A second run prints `Up to date`.
 
-| Variable | Where to find the value | Secret or public | Vercel environment |
-|---|---|---|---|
-| `DATABASE_URL` | Supabase, **Connect**, **Transaction pooler** string (port 6543). Replace the password placeholder. Percent-encode special characters in the password. | Secret | Production: production project. Preview and Development: development project. |
-| `AUTH_MODE` | Type `supabase` | Not secret | All |
-| `NEXT_PUBLIC_SUPABASE_URL` | Supabase, **Connect**, or Settings, API Keys. Looks like `https://<project-ref>.supabase.co` | Public | Per project, as above |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase, Settings, **API Keys**, legacy `anon` key | Public | Per project |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase, Settings, **API Keys**, legacy `service_role` key | Secret. It bypasses every security rule. | Per project |
-| `STORAGE_BUCKET` | Type `private` (must match `supabase/storage.sql`) | Not secret | All |
-| `AUTH_SECRET` | Make one: `openssl rand -hex 32` | Secret | All. Use a different value for Production. |
-| `CRON_SECRET` | Make one: `openssl rand -hex 32` | Secret | Production |
-| `BUSINESS_TZ` | Optional. Defaults to `America/Chicago`. | Not secret | All, only if changing it |
-| `ANTHROPIC_API_KEY`, `AI_MODEL` | Optional. Both needed to turn AI help on. Leave empty to run without AI. | Key is secret | Production, later |
-| `WHATNOT_API_TOKEN` | Optional. See [07 Marketplaces and Whatnot](07-marketplaces-and-whatnot.md). | Secret | Production, later |
-| `WHATNOT_LIVE_SYNC` | Leave unset | Not secret | None |
-| `DB_POOL_MAX` | Optional. Default 5. | Not secret | Only if you see connection errors |
+If a file fails: it is rolled back whole, earlier files stay applied, later ones do not run. Fix the cause and run again. Known soft spot, never run on Supabase: the `pg_trgm` indexes in `0110`. If that file fails, enable `pg_trgm` under Database, Extensions and run again.
 
-Never set these on Vercel: `ALLOW_LOCAL_AUTH`, `STORAGE_MODE=local`, `LOCAL_STORAGE_DIR`, `AUTH_MODE=local`. The app refuses to start in local sign-in mode on Vercel.
+Check (SQL Editor), expecting no rows from the first two and `false` from the third:
 
-Notes:
+```sql
+select tablename from pg_tables where schemaname = 'public' and not rowsecurity;
+select table_name from information_schema.role_table_grants where grantee = 'anon' and table_schema = 'public';
+select public from storage.buckets where id = 'private';
+```
 
-- **`AUTH_SECRET` on the live site.** `.env.example` calls it development only. That comment is out of date. The app also uses it to sign the short-lived tickets for uploads over 3 MB (`src/lib/uploads.ts`). If it is not set, the app signs those tickets with the service role key instead. Set `AUTH_SECRET` so the service role key is not used for that.
-- **`BUSINESS_TZ`** is read by the app (`src/server/reports.ts`) but is not listed in `.env.example`.
-- **Key names.** Supabase's API keys page says the legacy `anon` and `service_role` keys keep working alongside the newer publishable and secret keys, that all of them are under Settings, API Keys, and that the legacy keys are being deprecated in early 2027 (https://supabase.com/docs/guides/api/api-keys, read 2026-12-15). This app has only been built against the legacy keys, and even those have not been run. Check the current key names when you create the projects, and plan to retest when Supabase retires the legacy keys.
-- **Transaction pooler.** The app turns prepared statements off, which that mode requires (`src/lib/db.ts`). Source for which string to use: https://supabase.com/docs/guides/database/connecting-to-postgres, read 2026-12-15.
+Alternative to your own computer: the **Migrate database** workflow (section 9).
 
-## 5. Create a private GitHub repository and push
+## 4. Close public sign-ups
 
-The project folder already has a local git repository on branch `main`, but only the starter commit is in it. The app itself is not committed yet.
+The app has no sign-up page. People are added by the owner. Supabase must refuse sign-ups too, or a stranger could create a sign-in with the public key. A sign-in alone gets nothing (no team row means the "not on the team" page and no data), but close it anyway.
 
-1. Check that no secrets will be committed:
+For each project (command 2):
 
-   ```bash
-   git status --short
-   git check-ignore .env.local      # should print .env.local
-   ```
+```bash
+read -rs SUPABASE_ACCESS_TOKEN && export SUPABASE_ACCESS_TOKEN    # Supabase dashboard, Account, Access Tokens
+node scripts/configure-auth.mjs --project-ref <ref> --site-url https://<site address> --dry-run
+node scripts/configure-auth.mjs --project-ref <ref> --site-url https://<site address>
+unset SUPABASE_ACCESS_TOKEN                                       # then delete the token in the dashboard
+```
 
-   `.env.local`, `.next`, `node_modules` and `.localdb` are ignored. `.env.example` is committed on purpose and holds no values.
-2. Commit:
+It sets, through Supabase's Management API: sign-ups off, the Site URL, the allowed redirect for password reset links, and a reset email that links to this app's `/reset-password` page.
 
-   ```bash
-   git add -A
-   git commit -m "Resale Studio"
-   ```
+Then confirm by eye, in each project: **Authentication, Sign In / Providers**, "Allow new users to sign up" is off. Supabase's page says that with it disabled "only existing users can sign in" (https://supabase.com/docs/guides/auth/general-configuration, read 2026-12-15).
 
-3. On GitHub create a new repository. Set it to **Private**. Do not add a README or license there.
-4. Push:
+If the script fails, set those by hand in the dashboard. The script is Built, not yet run. Two things to know:
 
-   ```bash
-   git remote add origin <the repository address GitHub shows you>
-   git push -u origin main
-   ```
+- Email templates: Supabase's email templates page says projects on the Free plan created on or after 2026-06-03 cannot edit templates while using the built-in email service (https://supabase.com/docs/guides/auth/auth-email-templates, read 2026-12-14). The script then applies everything else and says so. Reset emails still work, but only when the link is opened in the same browser that asked for it.
+- Supabase's built-in email "has a rate limit of 2 emails per hour" and is best effort (https://supabase.com/docs/guides/auth/passwords, read 2026-12-15). That is enough for a one-person business, because the owner can also set anyone's password from the Team screen and you can make her a fresh link (section 6). For anything more, connect custom SMTP in Supabase.
 
-## 6. Import into Vercel and set the variables
+The site address is not known until section 5 if you use Vercel's generated domain. Either add your own domain first, or run this step after section 5 and before section 6.
 
-1. In Vercel choose to add a new project and import the GitHub repository. Grant Vercel access to that one repository only.
-2. Framework: Next.js (detected). Leave build settings at their defaults.
-3. Before the first deploy, open the Environment Variables section and enter the variables from the table in step 4:
-   - Enter each one **twice**: once for **Production** with the production project's values, once for **Preview** and **Development** with the development project's values.
-   - Mark secret values as sensitive if Vercel offers that.
+## 5. Create the Vercel project and set the variables
+
+1. In Vercel, add a project and import the GitHub repository. Grant access to that one repository only.
+2. Framework: Next.js. Set **Build Command** to `npm run build` (so the `prebuild` step runs; it writes the list of migrations the health check compares against).
+3. Before the first deploy, enter the variables from section 7. Each one **twice**: scoped to **Production** with the production project's values, and scoped to **Preview** and **Development** with the development project's values. `PRODUCTION_PROJECT_REF` is the exception: the same value (the production ref) in all three.
 4. Deploy.
-5. Plan and limits: check current terms. Two facts that affect this app, from Vercel's docs:
-   - Request bodies over 4.5 MB are refused, and function time limits depend on the plan (https://vercel.com/docs/functions/limitations, read 2026-12-15, as recorded in `docs/_notes/admin.md`). This is why large photos and receipts go straight to storage, and why big exports are split into parts.
-   - On the Hobby plan a scheduled job may run only once per day and may start at any point within its scheduled hour (https://vercel.com/docs/cron-jobs/usage-and-pricing, read 2026-12-15, page copy dated 2026-12-14). Both jobs in `vercel.json` fit that rule.
 
-## 7. Scheduled jobs and `CRON_SECRET`
+Environments never share data, and the app enforces it (`src/lib/env.ts`, Tested): a deployment that is not production refuses to start if its database or Supabase address is the production project. The production deployment refuses to start if they are not. On Vercel it also refuses to start when `PRODUCTION_PROJECT_REF` is missing. If the first build fails with a message starting "Refusing to start" or "PRODUCTION_PROJECT_REF is not set", that guard is doing its job: fix the variables.
 
-`vercel.json` schedules two jobs:
+Never set on Vercel: `ALLOW_LOCAL_AUTH`, `AUTH_MODE=local`, `STORAGE_MODE=local`, `LOCAL_STORAGE_DIR`.
 
-| Job | Schedule (UTC) | What it does |
-|---|---|---|
-| `/api/cron/daily` | `0 11 * * *` (5 am Central standard time, 6 am Central daylight time) | Creates Heads Up notices, turns off helpers whose end date has passed |
-| `/api/cron/weekly` | `30 11 * * 1` (Mondays) | Weekly notices and summary |
+Limits that shaped the app, from Vercel's docs: request bodies over 4.5 MB are refused and function time limits depend on the plan (https://vercel.com/docs/functions/limitations, read 2026-12-15); on Hobby a scheduled job runs at most once a day, at any point within its hour (https://vercel.com/docs/cron-jobs/manage-cron-jobs, read 2026-12-14). Both jobs in `vercel.json` fit.
 
-1. Make sure `CRON_SECRET` is set for Production (step 4), then redeploy. Vercel's docs say a deployment keeps the value it was built with, so a change takes effect only after the next deployment.
-2. Vercel's docs say it sends the value as `Authorization: Bearer <value>` when it calls the job, runs scheduled jobs only on the production deployment, and does not retry a failed run. The app's handlers answer 503 when the secret is not configured and 401 when the caller's secret is wrong (Tested locally).
-3. To see runs: in the Vercel project open Observability, Schedules, Cron Jobs, then **View Logs** for the job.
+### Deployment protection
 
-Source for items 1 to 3: https://vercel.com/docs/cron-jobs/manage-cron-jobs, read 2026-12-15, page copy dated 2026-12-14. The same page calls Cron Jobs a legacy feature that will be migrated to "Schedules". Check current terms when you set this up.
+Source for this subsection: https://vercel.com/docs/deployment-protection, read 2026-12-15 (page dated 2026-09-15).
 
-If the job never runs, the app still works: an owner or partner with money access opening Home triggers the same notices at most once an hour, and helper end dates are enforced by the database regardless.
+1. Project **Settings, Deployment Protection**.
+2. Choose **Standard Protection** with **Vercel Authentication**. The page says Standard Protection "is available on all plans" and "protects all domains except production domains". Preview addresses and generated deployment addresses then need a Vercel sign-in with access to the project.
+3. Do **not** choose All Deployments. It would put a Vercel sign-in in front of the production address, and Kaitlyn has no Vercel account.
+4. Password Protection is not needed. The page lists it as a paid add-on on Pro and not available on Hobby (check current terms).
 
-## 8. Confirm nothing is public
+Production is protected by the app itself: every address needs a team sign-in except the five listed in section 10, and every response tells search engines to stay away.
 
-Do each check on the production address.
+Not verified: that Vercel's scheduled jobs pass through Standard Protection. The cron page says they are invoked "on the production deployment serving your production domain", which Standard Protection leaves open. Check the first run's log (section 8).
 
-| Check | How | Expected |
-|---|---|---|
-| Signed-out visitors see nothing | Open the site in a private browser window. Try `/inventory` and `/money`. | Redirected to the sign-in page |
-| Health address reveals nothing | Open `/api/health` | `{"ok":true}` and nothing else |
-| Search engines are told to stay away | `curl -sI https://<your address>/login` | A header `x-robots-tag: noindex, nofollow, noarchive` |
-| Other safety headers | Same command | `x-frame-options: SAMEORIGIN`, `x-content-type-options: nosniff`, `referrer-policy: no-referrer` |
-| Scheduled job addresses need the secret | `curl -si https://<your address>/api/cron/daily` | 401 (or 503 if `CRON_SECRET` is not set) |
-| Row level security on every table | The SQL in step 2 | Zero tables without it |
-| File bucket is private with no policies | The SQL in step 2 | `public = false`, no policies |
-| No grants to anonymous visitors | The SQL in step 2 | Zero rows |
-| The public key alone reads nothing | In a terminal: `curl -s "https://<project-ref>.supabase.co/rest/v1/items?select=*" -H "apikey: <anon key>"` (type the key at the prompt, do not save the command) | A permission error or an empty list. Never rows. |
-| Sign-ups are closed | Supabase, Authentication settings | New user sign-ups off |
+## 6. Create the owner
 
-Also keep the GitHub repository private, and turn on two-step sign-in for the GitHub, Vercel and Supabase accounts.
+Signing in never makes anyone an owner. The owner is created once, by you (command 3):
 
-Not verified here: how Vercel preview deployments are protected on your plan. Preview addresses run the same app and require sign-in, and they point at the development database. Check current terms for preview protection.
+```bash
+read -rs DATABASE_URL && export DATABASE_URL                      # production, direct or session pooler string
+read -rs SUPABASE_SECRET_KEY && export SUPABASE_SECRET_KEY        # production secret key
+export NEXT_PUBLIC_SUPABASE_URL=https://<production ref>.supabase.co
+node scripts/provision-owner.mjs --email <Kaitlyn's email> --name "Kaitlyn" --site-url https://<site address>
+unset DATABASE_URL SUPABASE_SECRET_KEY
+```
 
-## 9. First-run verification checklist
+It creates her sign-in (already confirmed, random password nobody knows), creates her owner row through `app.provision_owner`, and prints **once** a one-time link where she chooses her own password. Send her that link directly.
 
-These exercise the paths that have never run. Do them on the **development** deployment first, then on production. Record the result of each.
+| Situation | What to do |
+|---|---|
+| The link expired or was lost | Run again with `--recovery-link` added. Nothing else changes. |
+| You would rather hand over a temporary password | Add `--temp-password`. It is printed once. She changes it under Settings, Change my password. |
+| "Refused: an active owner already exists" | Correct. A second owner is added by the owner on the Team screen, or on purpose with `--add-second-owner`. |
+| Development project | Same command with the development values and your own email. |
 
-| # | Step | Passes when | Path it proves |
+A signed-in browser session cannot run the provisioning function, and row level security refuses a direct write as well (Tested: `tests/infra.test.ts`).
+
+## 7. Environment variables
+
+`.env.example` documents each one. `src/lib/env.ts` is where the app reads them. A test fails if the code reads a variable that is missing from `.env.example`.
+
+| Variable | Secret or public | Environments | Where the value comes from |
 |---|---|---|---|
-| 1 | Open `/api/health` signed out | `{"ok":true}` | Deployment answers |
-| 2 | Sign in with the user from step 3 | You land on Home. `profiles` has one owner row. | Supabase sign-in, first-owner rule |
-| 3 | More, Settings, **Run system check** | Database, storage and sign-in lines are good | Database connection, storage write and read with the service role key |
-| 4 | More, Photos, pick an item, take or choose a photo **over 3 MB** | The photo appears on the item. In Supabase Storage the file is under `photos/<item number>/`. | Signed upload link straight to Supabase Storage, signed viewing links |
-| 5 | Take a small photo (under 3 MB) | Appears on the item | Upload through the server |
-| 6 | Remove that photo (owner) | It is gone from the item and from the bucket | File delete |
-| 7 | More, Purchases, Receipts: upload a receipt PDF or photo | It appears and opens for review. Note whether a PDF previews inside the page. If the preview is blank, the "Open the receipt full size" link should still work. | Receipt storage, money-only file access |
-| 8 | More, Labels, **Print one test label** | A PDF opens. Print it and scan it (see [04 Hardware and printing](04-hardware-and-printing.md)). | Label PDF on the live site, printer, scanner |
-| 9 | More, Team, **Add a person** with a test email, as Inventory assistant | They can sign in in a private window, see Inventory, and cannot open Money | Creating sign-ins with the service role key, role rules on Supabase |
-| 10 | Turn that person off | Their next page load shows "not invited" or the sign-in page | Immediate turn-off |
-| 11 | More, Settings, **Change my password** | Sign out and back in with the new one | Password change in Supabase mode |
-| 12 | The morning after deploying, check the cron logs (step 7) | A 200 for `/api/cron/daily` | Vercel scheduled job with `CRON_SECRET` |
-| 13 | On Kaitlyn's iPhone: install to the Home Screen, sign in, scan a label with the camera | Works | Real device, camera, installed app |
-| 14 | More, Import & Export, **Download all my data** as owner | A zip downloads. `manifest.json` says `"complete": true`. | Export on the live site |
-| 15 | Add an order label file to an order (under 4 MB) | It attaches and opens | Server upload of label files |
+| `PRODUCTION_PROJECT_REF` | Public | All three, same value | The production project's ref |
+| `DATABASE_URL` | Secret | Production: production project. Preview and Development: development project. | Supabase, Connect, **Transaction pooler** string (port 6543), password filled in |
+| `NEXT_PUBLIC_SUPABASE_URL` | Public | Per project, as above | `https://<project-ref>.supabase.co` |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Public | Per project | Supabase, Settings, API Keys, publishable key |
+| `SUPABASE_SECRET_KEY` | Secret. Bypasses every data rule. | Per project | Supabase, Settings, API Keys, secret key |
+| `AUTH_MODE` | Public | All | Type `supabase` |
+| `AUTH_SECRET` | Secret | All, different value for Production | `openssl rand -hex 32` |
+| `CRON_SECRET` | Secret | Production (and Preview if you want to call the deep health check there) | `openssl rand -hex 32` |
+| `STORAGE_BUCKET` | Public | All | Type `private` |
+| `RESEND_API_KEY` | Secret | Optional. Production. | Resend, API Keys |
+| `EMAIL_FROM` | Public | Optional. Production. | A sender on a domain verified with Resend, like `Resale Studio <alerts@your-domain>` |
+| `VAPID_PUBLIC_KEY` | Public | Optional. Per environment. | `node scripts/gen-vapid.mjs` |
+| `VAPID_PRIVATE_KEY` | Secret | Optional. Per environment. | Same command |
+| `VAPID_SUBJECT` | Public | Optional | `mailto:<your address>` |
+| `ALERT_EMAIL` | Public | Optional. Production. | Your address, for error emails |
+| `SENTRY_DSN` | Treat as secret | Optional | A Sentry project's DSN |
+| `APP_URL` | Public | Optional | The site address. Worked out from the production domain on Vercel when unset. |
+| `ANTHROPIC_API_KEY`, `AI_MODEL` | Key is secret | Optional. Both needed for AI help. | Anthropic console; a current model name |
+| `AI_BASE_URL`, `AI_API_VERSION`, `AI_TIMEOUT_MS`, `AI_TOTAL_BUDGET_MS`, `AI_MAX_ATTEMPTS`, `AI_RETRY_BASE_MS` | Public | Leave unset | Tuning only |
+| `WHATNOT_API_TOKEN` | Secret | Optional | See [07 Marketplaces and Whatnot](07-marketplaces-and-whatnot.md) |
+| `WHATNOT_LIVE_SYNC` | Public | Leave unset | |
+| `DB_POOL_MAX` | Public | Only if you see connection errors | Default 5 |
+| `BUSINESS_TZ` | Public | Leave unset | The owner sets the time zone in Settings |
 
-If step 4 fails but step 5 works, large uploads are the problem. Photos over about 4 MB will not save until it is fixed. Check that `SUPABASE_SERVICE_ROLE_KEY` and `STORAGE_BUCKET` are right, then look at the browser's network tab for the failed request to the Supabase address.
+Legacy names `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are still read when the current names are empty, with a warning in the logs and a "Needs attention" line in the System check.
+
+Scripts only, in your shell, never in Vercel: `SUPABASE_ACCESS_TOKEN`, and the direct `DATABASE_URL`.
+
+GitHub: no repository secrets. The optional migrate workflow uses one **environment** secret, `DATABASE_URL`, in each of the `development` and `production` environments.
+
+## 8. Scheduled jobs
+
+`vercel.json` schedules `/api/cron/daily` (`0 11 * * *` UTC) and `/api/cron/weekly` (`30 11 * * 1`). They create Heads Up notices, turn off helpers past their end date, send due alerts, and record a heartbeat when every step finished.
+
+1. `CRON_SECRET` must be set for Production before the deployment that should run them. Vercel's cron page says a deployment keeps the value it was built with, sends it as `Authorization: Bearer <value>`, runs jobs only on the production deployment, and does not retry a failed run (https://vercel.com/docs/cron-jobs/manage-cron-jobs, read 2026-12-14). Use letters and numbers only.
+2. See runs under Observability, Schedules, Cron Jobs, **View Logs**. The same page calls Cron Jobs a legacy feature that will move to "Schedules": check current terms.
+
+If the jobs never run, the app still works: notices appear when the owner opens Home, alerts go out after page loads, and helper end dates are enforced by the database.
+
+## 9. CI and the migrate workflow
+
+Both are **Built, not yet run**. They were checked to be valid YAML and nothing more.
+
+| File | When | What |
+|---|---|---|
+| `.github/workflows/ci.yml` | Every push and pull request | Node 22, a Postgres 16 service, the database built from the migrations through `scripts/localdb.sh` and `scripts/migrate.mjs`, typecheck, lint, the full test suite, `next build` |
+| `.github/workflows/migrate.yml` | Only when you start it from the Actions tab | Status, dry run or apply against the development or production project |
+
+Setup for the migrate workflow (optional; section 3 does the same from your computer):
+
+1. Repository **Settings, Environments**: create `development` and `production`.
+2. In each, add the environment secret `DATABASE_URL` (direct or session pooler string).
+3. On `production`, add yourself as a required reviewer and limit deployment branches to `main`, if your plan offers that. GitHub's documentation says private repositories need GitHub Pro, Team or Enterprise for environments and environment secrets, and is not clear about required reviewers on those plans (https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments, read 2026-12-03). Check current terms.
+4. Whatever the plan: applying to production only runs from `main`, and only after you type the word `production` into the confirm box.
+
+## 10. What is public
+
+Tested (`tests/infra.test.ts`): the list below is exactly what a signed-out visitor can reach. A test fails if a new address becomes public.
+
+| Address | What a stranger gets |
+|---|---|
+| `/login` | The sign-in form, and "Forgot your password?" |
+| `/reset-password` | A form that only works with a valid one-time link |
+| `/api/health` | `{"ok":true}`, or `{"ok":false}` with status 503 when the database does not answer within 3 seconds. Nothing else. |
+| `/api/health/deep` | 401 without `Authorization: Bearer <CRON_SECRET>` |
+| `/api/cron/daily`, `/api/cron/weekly` | 401 without the same secret |
+| `/api/backup/*` | 401 without the owner's session or `Authorization: Bearer <backup token>`; 403 for a signed-in helper (tests/backup-routes.test.ts) |
+
+Everything else redirects to `/login` (pages) or answers 401 (addresses under `/api/`). Every response carries `X-Robots-Tag: noindex, nofollow, noarchive`.
+
+`vercel.json` sets `"buildCommand": "npm run build"`, so the `prebuild` step (the migration manifest that `/api/health/deep` compares with the database) always runs on Vercel.
+
+## 11. First-run verification
+
+Do these on the development deployment first, then production. Until each has passed on the real service it is Built, not yet run.
+
+| # | Step | Passes when |
+|---|---|---|
+| 1 | Open `/api/health` signed out | `{"ok":true}` |
+| 2 | `curl -s -H "Authorization: Bearer $CRON_SECRET" https://<site>/api/health/deep` | `"ok":true`; database, migrations and storage lines are `ok`. `daily_job` says `warn` until the first scheduled run. |
+| 3 | Open the owner's one-time link, choose a password | Lands on Home, signed in |
+| 4 | In a private window, try to sign up with the publishable key: `curl -s -X POST "https://<ref>.supabase.co/auth/v1/signup" -H "apikey: <publishable key>" -H "Content-Type: application/json" -d '{"email":"x@example.com","password":"a-long-password-1"}'` | An error saying sign-ups are disabled. No user appears under Authentication, Users. |
+| 5 | Create a second Supabase user by hand in the **development** dashboard, sign in as them | "Almost there" page. No data. They are not an owner. Delete the user. |
+| 6 | Settings, **Run system check** | Database, storage and sign-in lines are Working. No line mentions legacy keys. |
+| 7 | Team, add a person as Inventory assistant; sign in as them in a private window | They see Inventory and cannot open Money |
+| 8 | Turn that person off; try to sign in as them | Sign-in is refused. In Supabase, Authentication, Users, they show as banned. |
+| 9 | Turn them back on | They can sign in again |
+| 10 | Sign out, **Forgot your password?**, follow the email | New password works. Note whether the link works on a different device (it does only with the custom email template). |
+| 11 | Leave the phone signed in overnight | Still signed in next morning, no prompt (session refresh) |
+| 12 | Photos: add one over 3 MB and one under | Both appear |
+| 13 | The morning after: Cron Jobs, View Logs | 200 for `/api/cron/daily`; step 2 now shows `daily_job` ok |
+| 14 | Settings, Alerts: save an address, **Send a test email** (needs `RESEND_API_KEY`, `EMAIL_FROM`) | The email arrives |
+| 15 | On her iPhone, from the Home Screen app: Settings, Alerts, turn on alerts, send a test (needs the VAPID keys and the service worker change in the notes) | The alert appears |
+| 16 | Push a commit | The CI workflow goes green |
+| 17 | Open a preview deployment address signed out of Vercel | Vercel's sign-in, not the app |
+| 18 | Temporarily set a Preview variable to a production value and redeploy the preview | The build fails with "Refusing to start". Put it back. |
+
+Sessions, so she is not asked to sign in again: Supabase's sessions page says access tokens last 1 hour by default and "most applications should use the default", refresh tokens "never expire but can only be used once", and the limits that would sign her out (time-box, inactivity timeout, single session per user) are off unless set and "only available on Pro Plans and up" (https://supabase.com/docs/guides/auth/sessions, read 2026-12-15). In each project open **Authentication, Sessions** and confirm: no time-box, no inactivity timeout, single session per user off (she uses a phone and a tablet). Leave the refresh token reuse interval at its default. The app refreshes the session on every request (`src/proxy.ts`) and its session cookies are set to last 400 days by the installed `@supabase/ssr` package. On an iPhone the Home Screen app has its own storage, so she signs in once there even if she was signed in in Safari.
+
+## 12. Verified here, and what must be verified on the real service
+
+| Item | Verified here (local Postgres 16, automated) | Must be verified on the real service |
+|---|---|---|
+| Migration runner: apply, re-run, edited file refused, rollback of a failed file, baseline | Yes | First run on Supabase, including `storage.sql` and the direct or pooler connection |
+| No table without row level security, nothing granted to anonymous | Yes | The SQL in section 3 |
+| Owner provisioning: stranger cannot become owner, script works, second run refuses | Yes (database part, local sign-in) | The Supabase admin calls: create user, one-time link, `/reset-password` completing it |
+| Public sign-ups closed | No | Section 4 and checklist step 4 |
+| Current Supabase keys | Name handling and fallback only | That publishable and secret keys work for sign-in, storage and admin calls |
+| Session refresh, `getClaims` | No (needs Supabase) | Checklist steps 3 and 11 |
+| Password reset by email | Form validation only | Checklist step 10 |
+| Turning someone off blocks their sign-in | Yes, with the local stand-in | Checklist steps 8 and 9 (Supabase ban and unban) |
+| Public address list, request gate | Yes | `curl` each address signed out |
+| Environment guard | Yes (the decision function) | Checklist step 18 |
+| Error log, Problems panel data, rate limits, redaction | Yes | That Next.js calls `onRequestError` on Vercel; cause one error and see it listed |
+| Sentry forwarding | Envelope format against Sentry's documented shape | A real Sentry project receiving it |
+| Error emails, alert emails | Request shape against Resend's documented API, with a stand-in | A real email arriving |
+| Push alerts | Encryption against RFC 8291's worked example, VAPID token signature | A real iPhone receiving one; needs the service worker change |
+| `/api/health`, `/api/health/deep` | Yes | Checklist steps 1 and 2 |
+| CI workflow, migrate workflow | YAML parses | First real run |
+| Deployment protection, cron under protection | No | Checklist steps 13 and 17 |
+| Time zone setting | Yes | None beyond a look at a few dates |
 
 ## Maintenance
 
-### Applying a future migration
+### A new migration
 
-1. Add the new `.sql` file to `supabase/migrations/` with a number higher than the last one. Never edit a file that has already been applied.
-2. Apply it to the **development** project first (psql or SQL Editor), then test on a preview deployment.
-3. Take the owner's complete data download (More, Import & Export) before touching production.
-4. Apply it to **production**, then deploy the matching code.
-5. If the file adds row level security policies that call `app.` functions, rerun `0900_rls_performance.sql` afterwards. It is safe to run repeatedly.
+1. Add a new `.sql` file to `supabase/migrations/` with a higher number. Never edit a file that has been applied: the runner refuses.
+2. Push. CI builds a database from scratch with it.
+3. Apply to development (`npm run migrate`, or the workflow), try it on a preview deployment.
+4. Take the owner's complete data download, then apply to production, then deploy the matching code.
+5. `/api/health/deep` reports a deployment whose database is behind its code.
 
-There is no migration tracking table. Keep a short note of which files have been applied to which project.
+`npm run migrate -- --status` lists applied and pending files at any time.
+
+A database that had files applied by hand before tracking existed: `npm run migrate -- --baseline` marks every current file as applied without running any. Only do that when every file really was applied. `--baseline-through <file>` marks up to a file.
+
+### Uptime monitoring
+
+Point any uptime monitor at `https://<production address>/api/health`, expecting status 200 and the text `"ok":true`, every few minutes. It checks the app and the database and reveals nothing. A monitor that can send a header can call `/api/health/deep` with `Authorization: Bearer <CRON_SECRET>` once or twice a day for the detailed checks: migrations, file storage, the daily job's last run, stuck urgent alerts and the error count. Use the production domain, not a preview address.
+
+### Errors
+
+The app records its own errors (`error_log`). The owner sees them under Settings, **Problems**, in plain words with counts. Optional extras: `ALERT_EMAIL` (with Resend configured) emails you a new distinct error at most once an hour, five emails an hour at most. `SENTRY_DSN` also forwards new distinct errors to Sentry.
 
 ### Rotating keys
 
 | Key | Steps |
 |---|---|
-| Database password | Reset it in Supabase (Connect dialog or Database settings). Update `DATABASE_URL` in Vercel. Redeploy. |
-| `SUPABASE_SERVICE_ROLE_KEY` and anon key | Follow the dashboard's current steps under Settings, API Keys. Update Vercel. Redeploy. Run System check. |
-| `AUTH_SECRET` | Replace the value in Vercel. Redeploy. Uploads in progress at that moment fail and can be retried. |
-| `CRON_SECRET` | Replace the value in Vercel for Production. Redeploy. Check the next run's log. |
-| `WHATNOT_API_TOKEN` | Regenerate or delete it in Whatnot's developer dashboard. Update Vercel. Redeploy. Use Test connection. |
-| `ANTHROPIC_API_KEY` | Replace it in the Anthropic console. Update Vercel. Redeploy. |
+| Database password | Reset in Supabase. Update `DATABASE_URL` in Vercel and the GitHub environment secret. Redeploy. |
+| Secret and publishable keys | Create new ones under Settings, API Keys. Update Vercel. Redeploy. Run System check. Delete the old ones. |
+| `AUTH_SECRET` | Replace in Vercel. Redeploy. Uploads in progress fail once and can be retried. |
+| `CRON_SECRET` | Replace for Production. Redeploy. Check the next run. |
+| VAPID keys | Replacing them disconnects every device. Each person turns alerts on again. |
+| Others | Replace at the provider, update Vercel, redeploy. |
 
-A running deployment keeps its old values. Always redeploy after changing a variable. If a key may have leaked, rotate it first and investigate second.
+A running deployment keeps its old values. Always redeploy. If a key may have leaked, rotate first, investigate second.
 
-### Updating dependencies
-
-1. On a branch: `npm outdated`, then update a few packages at a time.
-2. Run `npm run typecheck`, `npm test` and `npm run build`. All must pass.
-3. Push the branch, open the preview deployment (development database) and click through the first-run checklist items 2 to 8.
-4. Merge to `main` to deploy production.
-
-Take extra care with `next`, `@supabase/ssr`, `@supabase/supabase-js` and `postgres`. `AGENTS.md` warns that this Next.js version differs from older ones. Read its upgrade notes before a major version change.
-
-### Changing the business time zone
-
-It is set in two places and both must match:
-
-1. App: set `BUSINESS_TZ` in Vercel (for example `America/New_York`) and redeploy.
-2. Database: in the SQL Editor run
-   `update settings set value = value || '{"timezone":"America/New_York"}' where key = 'business';`
-
-### Where the logs are
+### Where to look
 
 | What | Where |
 |---|---|
-| App errors and page requests | Vercel project, Logs |
-| Scheduled job runs | Vercel project, Observability, Schedules, Cron Jobs, View Logs |
-| Build failures | Vercel project, Deployments, the failed deployment |
+| App problems in plain words | In the app: Settings, Problems (owner) |
+| Raw logs | Vercel project, Logs |
+| Scheduled job runs | Vercel, Observability, Schedules, Cron Jobs, View Logs |
+| Alerts sent | In the app: Settings, Alerts, Recently sent |
 | Database and sign-in logs | Supabase project, Logs |
-| Who changed money records or team access | In the app: More, Money, Change history, and More, Team |
-| Import results | In the app: More, Import & Export, Import history |
+| Team and money changes | In the app: Team, and Money, Change history |
 
-The app has no error-reporting service connected. Problems surface in the Vercel logs and on the System check screen.
+### Updating dependencies
+
+On a branch: update a few packages, run `npm run typecheck`, `npm test`, `npm run build`, push, let CI pass, click through checklist steps 3 to 12 on the preview, then merge. Take extra care with `next`, `@supabase/ssr`, `@supabase/supabase-js` and `postgres`.

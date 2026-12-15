@@ -2,8 +2,12 @@
 // Usage: node e2e/crawl.mjs <base> <size> <paths-file> [shots]
 import { chromium, devices } from "playwright";
 import fs from "fs";
+import { fillPath, seedIds, signIn } from "./lib.mjs";
+// paths may name seeded ids as {name} (see e2e/seed.ts); they are filled from e2e/.seed.json
 const [base, size = "mobile", file, shots] = process.argv.slice(2);
-const paths = fs.readFileSync(file, "utf8").split("\n").map((s) => s.trim()).filter(Boolean);
+const raw = fs.readFileSync(file, "utf8").split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
+const ids = raw.some((p) => p.includes("{")) ? seedIds() : {};
+const paths = raw.map((p) => fillPath(p, ids));
 const opts = size === "mobile" ? devices["iPhone 14"] : size === "ipad" ? devices["iPad (gen 7) landscape"] : { viewport: { width: 1280, height: 850 } };
 const browser = await chromium.launch();
 const ctx = await browser.newContext({ ...opts });
@@ -11,10 +15,7 @@ const page = await ctx.newPage();
 let errs = [];
 page.on("console", (m) => { if (m.type() === "error" && !/404 \(Not Found\)|favicon/.test(m.text())) errs.push(m.text().slice(0, 300)); });
 page.on("pageerror", (e) => errs.push("PAGEERROR " + String(e).slice(0, 300)));
-await page.goto(base + "/login");
-await page.fill("input[name=email]", process.env.E2E_EMAIL ?? "owner@example.test");
-await page.fill("input[name=password]", process.env.E2E_PASSWORD ?? "devpass");
-await Promise.all([page.waitForURL((u) => !u.pathname.startsWith("/login")), page.click("button[type=submit]")]);
+await signIn(page, base);
 let bad = 0;
 for (const p of paths) {
   errs = [];

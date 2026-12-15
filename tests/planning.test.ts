@@ -256,8 +256,11 @@ describe("scheduled jobs", () => {
     expect(ran).toBe(0);
     const ok = await notify.handleCron(req("Bearer s3cret"), "weekly", "s3cret", runner as never, now);
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toMatchObject({ ok: true, kind: "weekly" });
-    expect(ran).toBe(1);
+    const body = await ok.json();
+    expect(body).toMatchObject({ ok: true, kind: "weekly", failed: [] });
+    // wave 2: the job is a list of isolated steps, each in its own transaction and each recorded, so the runner is used more than once
+    expect(body.steps.map((s: { step: string }) => s.step)).toEqual(["notices", "deliver", "heartbeat"]);
+    expect(ran).toBeGreaterThanOrEqual(body.steps.length);
   });
   it("the real route handlers check the configured secret", async () => {
     const daily = await import("@/app/api/cron/daily/route");
@@ -274,5 +277,64 @@ describe("scheduled jobs", () => {
     expect(body.created).toBeGreaterThanOrEqual(1);
     expect((await weekly.GET(req("Bearer test-cron-secret"))).status).toBe(200);
     expect(before).toBeGreaterThanOrEqual(0);
+  });
+});
+
+// Wave 2: paging with real totals.
+describe("paging and totals: inbox, similar pieces, pickers", () => {
+  it("the inbox pages through 75 notices without repeats, and its totals cover all of them", async () => {
+    await t.asService(async (tx) => {
+      await tx`delete from notifications`;
+      // 75 notices; five of them share one timestamp to the microsecond
+      await tx`insert into notifications(kind, title, dedupe_key, created_at)
+               select 'aged', 'Note ' || g, 'page:' || g, timestamptz '2026-02-01 09:00:00+00' + make_interval(mins => case when g > 70 then 70 else g end) from generate_series(1, 75) g`;
+    });
+    const seen: string[] = [];
+    let before: string | null = null, pages = 0;
+    do {
+      const page: Awaited<ReturnType<typeof notify.inbox>> = await t.asUser(assistant, (tx) => notify.inbox(tx, { before }));
+      expect(page.total).toBe(75); expect(page.unread).toBe(75);
+      expect(page.rows.length).toBeLessThanOrEqual(notify.INBOX_PAGE);
+      seen.push(...page.rows.map((r) => r.id));
+      before = page.next; pages++;
+    } while (before && pages < 10);
+    expect(pages).toBe(3);                    // 30 + 30 + 15
+    expect(seen).toHaveLength(75);
+    expect(new Set(seen).size).toBe(75);
+    await t.asUser(assistant, (tx) => notify.markRead(tx, seen[0]));
+    const fresh = await t.asUser(assistant, (tx) => notify.inbox(tx, { unreadOnly: true }));
+    expect(fresh.total).toBe(74); expect(fresh.unread).toBe(74);
+  });
+
+  it("similar pieces on hand: a page at a time, with the same total the evaluation reports", async () => {
+    const pid = await t.asUser(owner, async (tx) => {
+      const p = (await tx`insert into products(name, brand, category) values ('Pager Tee','Pagebrand','Tees') returning id`)[0].id as string;
+      await core.createItems(tx, { count: 25, productId: p, userId: owner });
+      return p;
+    });
+    const e = await t.asUser(owner, (tx) => planning.evaluatePurchase(tx, { productId: pid, qty: 1, totalCostCents: 100, expectedPriceCents: 500 }, now));
+    expect(e.similar.onHand).toBe(25);
+    const p1 = await t.asUser(owner, (tx) => planning.similarItems(tx, { productId: pid }));
+    expect(p1.total).toBe(25); expect(p1.items).toHaveLength(planning.SIMILAR_PAGE); expect(p1.next).not.toBeNull();
+    const p2 = await t.asUser(owner, (tx) => planning.similarItems(tx, { productId: pid }, { after: p1.next }));
+    expect(p2.items).toHaveLength(5); expect(p2.next).toBeNull(); expect(p2.total).toBe(25);
+    expect(new Set([...p1.items, ...p2.items].map((i) => i.id)).size).toBe(25);
+    // the same set by brand and category, and nothing at all when there is nothing to match on
+    expect((await t.asUser(owner, (tx) => planning.similarItems(tx, { brand: "pagebrand", category: "tees" }))).total).toBe(25);
+    expect(await t.asUser(owner, (tx) => planning.similarItems(tx, {}))).toEqual({ items: [], total: 0, next: null });
+    expect(JSON.stringify(p1)).not.toMatch(/cents|cost/i);
+  });
+
+  it("the product picker is bounded, says how many there are, narrows in the database, and never drops the chosen product", async () => {
+    await t.asUser(owner, (tx) => tx`insert into products(name, brand) select 'Filler ' || g, 'Zed' from generate_series(1, 230) g`);
+    const all = await t.asUser(owner, (tx) => planning.planningPickers(tx));
+    expect(all.products).toHaveLength(planning.PICKER_CAP);
+    expect(all.productsTotal).toBeGreaterThanOrEqual(232);         // 230 fillers, Thermal Top, Pager Tee
+    const narrowed = await t.asUser(owner, (tx) => planning.planningPickers(tx, { q: "filler 22" }));
+    expect(narrowed.productsTotal).toBe(12);                        // every word must match: Filler 22, Filler 122, Filler 220 to 229
+    expect(narrowed.products).toHaveLength(12);
+    const kept = await t.asUser(owner, (tx) => planning.planningPickers(tx, { q: "filler 22", keep: productY }));
+    expect(kept.products[0].id).toBe(productY);
+    expect(kept.products).toHaveLength(13);
   });
 });

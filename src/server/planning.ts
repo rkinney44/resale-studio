@@ -87,8 +87,8 @@ export async function evaluatePurchase(tx: Tx, p: Proposed, now = new Date()): P
   else if (category) { match = tx`lower(p.category) = lower(${category})`; matchedBy = "category"; matchLabel = category; }
 
   const sim = (await tx`
-    select count(*)::int as n, avg(greatest(0, current_date - coalesce(i.received_at, i.created_at)::date))::float8 as avg_age,
-           max(greatest(0, current_date - coalesce(i.received_at, i.created_at)::date))::int as oldest,
+    select count(*)::int as n, avg(app.age_days(i.received_at, i.created_at))::float8 as avg_age,
+           max(app.age_days(i.received_at, i.created_at))::int as oldest,
            count(*) filter (where c.cost_cents is null)::int as unknown, coalesce(sum(c.cost_cents),0)::bigint as known
     from items i left join products p on p.id = i.product_id join item_costs c on c.item_id = i.id
     where i.status in ${tx(ON_HAND)} and ${match}`)[0];
@@ -168,10 +168,51 @@ export async function evaluatePurchase(tx: Tx, p: Proposed, now = new Date()): P
   };
 }
 
-export async function planningPickers(tx: Tx) {
-  const products = await tx<{ id: string; name: string; brand: string | null }[]>`select id, name, brand from products where not archived order by brand nulls last, name limit 500`;
-  const suppliers = await tx<{ id: string; name: string }[]>`select id, name from suppliers order by name`;
-  const f = (await tx`select array(select distinct brand from products where brand is not null and brand <> '' order by 1) as brands,
-                             array(select distinct category from products where category is not null and category <> '' order by 1) as categories`)[0];
-  return { products, suppliers, brands: (f.brands ?? []) as string[], categories: (f.categories ?? []) as string[] };
+export const PICKER_CAP = 200;
+/**
+ * The pickers on the Before I Buy form. Every list is bounded; when there are more products than fit, `productsTotal` says so and
+ * `q` narrows the list in the database (name, brand or category contains the words). `keep` makes sure the chosen product stays in the list.
+ */
+export async function planningPickers(tx: Tx, a: { q?: string | null; keep?: string | null } = {}) {
+  let where = tx`not p.archived`;
+  for (const w of (a.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 5)) {
+    const like = `%${w.toLowerCase().slice(0, 60).replace(/[\\%_]/g, (m) => "\\" + m)}%`;
+    where = tx`${where} and (coalesce(p.brand,'') || ' ' || p.name || ' ' || coalesce(p.category,'')) ilike ${like}`;
+  }
+  const productsTotal = (await tx`select count(*)::int as n from products p where ${where}`)[0].n as number;
+  const keep = a.keep && /^[0-9a-f-]{36}$/i.test(a.keep) ? a.keep : null;
+  const products = await tx<{ id: string; name: string; brand: string | null }[]>`
+    select p.id, p.name, p.brand from products p where (${where}) ${keep ? tx`or p.id = ${keep}` : tx``}
+    order by (p.id = ${keep ?? "00000000-0000-0000-0000-000000000000"}::uuid) desc, p.brand nulls last, p.name, p.product_seq limit ${PICKER_CAP}`;
+  const suppliers = await tx<{ id: string; name: string }[]>`select id, name from suppliers order by name limit ${PICKER_CAP}`;
+  const f = (await tx`select array(select distinct brand from products where brand is not null and brand <> '' order by 1 limit ${PICKER_CAP}) as brands,
+                             array(select distinct category from products where category is not null and category <> '' order by 1 limit ${PICKER_CAP}) as categories,
+                             (select count(*)::int from suppliers) as suppliers_total`)[0];
+  return { products: [...products], productsTotal, suppliers: [...suppliers], suppliersTotal: f.suppliers_total as number, brands: (f.brands ?? []) as string[], categories: (f.categories ?? []) as string[] };
+}
+
+export type SimilarItem = { id: string; item_code: string; item_seq: number; display_name: string; size: string | null; color: string | null; status: string; age_days: number; location_code: string | null };
+export const SIMILAR_PAGE = 20;
+/**
+ * The similar pieces already on hand, behind the "On hand" number of an evaluation: longest-waiting first, a page at a time,
+ * with the total for the whole match (the same rule evaluatePurchase uses: the product, else brand and category, else whichever was given).
+ * `after` is the cursor returned as `next`. No money.
+ */
+export async function similarItems(tx: Tx, p: Pick<Proposed, "productId" | "brand" | "category">, a: { limit?: number; after?: string | null } = {}): Promise<{ items: SimilarItem[]; total: number; next: string | null }> {
+  const brand = p.brand?.trim() || null, category = p.category?.trim() || null;
+  let match;
+  if (p.productId) match = tx`v.product_id = ${p.productId}`;
+  else if (brand && category) match = tx`lower(v.brand) = lower(${brand}) and lower(v.category) = lower(${category})`;
+  else if (brand) match = tx`lower(v.brand) = lower(${brand})`;
+  else if (category) match = tx`lower(v.category) = lower(${category})`;
+  else return { items: [], total: 0, next: null };
+  const limit = Math.min(Math.max(a.limit ?? SIMILAR_PAGE, 1), 100);
+  const m = /^(\d{1,7})\.(\d{1,15})$/.exec(a.after ?? "");
+  const cur = m ? tx`and (v.age_days < ${Number(m[1])} or (v.age_days = ${Number(m[1])} and v.item_seq > ${Number(m[2])}))` : tx``;
+  const total = (await tx`select count(*)::int as n from v_items v where v.status in ${tx(ON_HAND)} and ${match}`)[0].n as number;
+  const rows = await tx<SimilarItem[]>`
+    select v.id, v.item_code, v.item_seq, v.display_name, v.size, v.color, v.status, v.age_days, v.location_code
+    from v_items v where v.status in ${tx(ON_HAND)} and ${match} ${cur} order by v.age_days desc, v.item_seq limit ${limit + 1}`;
+  const items = rows.slice(0, limit), last = items[items.length - 1];
+  return { items, total, next: rows.length > limit && last ? `${last.age_days}.${last.item_seq}` : null };
 }

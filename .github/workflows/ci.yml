@@ -1,0 +1,99 @@
+# Runs on every push and pull request: the database is built from the migrations, then typecheck, lint, the full test
+# suite and a production build.
+#
+# BUILT, NOT YET RUN: no GitHub repository existed when this was written, so this file has never executed.
+# It was only checked to be valid YAML. Expect to adjust small things on its first real run.
+# Action versions (v7 of checkout and setup-node) were the latest majors listed on their GitHub release pages when read
+# (pages dated 2026-11). No secrets are needed: nothing here talks to Supabase, Vercel or any outside service.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # scripts/localdb.sh uses an already-running server when PGHOST is set (it starts its own otherwise).
+      # The test harness calls that script once per test file to get a fresh database, so the tests need no changes.
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      CI: "true"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Make sure psql is available
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+
+      # Same steps a developer runs: create the database, add the roles and auth stub that stand in for Supabase
+      # (scripts/sql/local-auth-stub.sql), then apply every migration through scripts/migrate.mjs.
+      - name: Build a database from the migrations
+        run: |
+          scripts/localdb.sh resale_ci | tail -n 1 > /tmp/ci-db-url
+          echo "DATABASE_URL=$(cat /tmp/ci-db-url)" >> "$GITHUB_ENV"
+
+      - name: Migrations are fully applied and a second run changes nothing
+        run: |
+          npm run migrate -- --status
+          npm run migrate
+
+      # The list of migrations compiled into the app (used by /api/health/deep) must match the folder.
+      - name: Migration manifest is current
+        run: |
+          node scripts/gen-migration-manifest.mjs
+          git diff --exit-code -- src/app/api/health/migrations.generated.json
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests
+        run: npx vitest run
+        env:
+          AUTH_SECRET: ci-only-not-a-real-secret-0123456789abcdef
+
+      # "npm run build" also runs the prebuild step that writes the migration manifest the health check uses.
+      - name: Production build
+        run: npm run build
+        env:
+          AUTH_MODE: supabase
+          AUTH_SECRET: ci-only-not-a-real-secret-0123456789abcdef
+          NEXT_PUBLIC_SUPABASE_URL: https://ci-placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_placeholder
+          NEXT_TELEMETRY_DISABLED: "1"

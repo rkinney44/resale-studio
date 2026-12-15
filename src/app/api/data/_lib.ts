@@ -1,4 +1,5 @@
 import { can, getCtx, type Ctx } from "@/lib/auth";
+import { todayISO } from "@/lib/time";
 import { UserError } from "@/server/core";
 
 /** Sign-in check for the download routes. Returns the person's context, or the response to send instead. */
@@ -10,7 +11,7 @@ export async function downloadCtx(allow: (ctx: Ctx) => boolean): Promise<Ctx | R
 }
 export const worksInventory = (ctx: Ctx) => ctx.canFin || can(ctx, "inventory");
 
-const stamp = () => new Date().toISOString().slice(0, 10);
+const stamp = () => todayISO(); // the business's own calendar day, not the server's
 const headers = (type: string, name: string) => ({
   "Content-Type": type,
   "Content-Disposition": `attachment; filename="${name.replace(/[^a-zA-Z0-9._-]+/g, "-")}"`,
@@ -25,22 +26,4 @@ export function failure(e: unknown) {
   return new Response("That download couldn't be made. Please try again.", { status: 500 });
 }
 
-/**
- * Turn a producer that pushes bytes into a stream the browser downloads as it is made, so a large zip never has to sit
- * in memory whole. `drain` pauses the producer while the browser is still catching up.
- */
-export function pushStream(produce: (push: (chunk: Uint8Array) => void, drain: () => Promise<void>) => Promise<unknown>): ReadableStream<Uint8Array> {
-  let wake: (() => void) | null = null;
-  let gone = false;
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const push = (chunk: Uint8Array) => { if (gone) throw new Error("download canceled"); if (chunk.length) controller.enqueue(chunk); };
-      const drain = () => (gone || (controller.desiredSize ?? 1) > 0 ? Promise.resolve() : new Promise<void>((r) => { wake = r; }));
-      produce(push, drain).then(
-        () => { if (!gone) controller.close(); },
-        (e) => { if (!gone) { console.error(e); controller.error(e); } });
-    },
-    pull() { wake?.(); wake = null; },
-    cancel() { gone = true; wake?.(); wake = null; },
-  }, { highWaterMark: 8 * 1024 * 1024, size: (c) => c.byteLength });
-}
+export { pushStream } from "./stream";

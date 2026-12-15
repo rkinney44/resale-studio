@@ -42,8 +42,8 @@ export function useTotal(v: { merchandise: string; shipping: string; tax: string
   return m === null ? null : m + s + t - d;
 }
 
-export function PurchaseForm({ action, suppliers, initial, submitLabel }: {
-  action: (fd: FormData) => Promise<Result<DupWarning>>; suppliers: string[]; initial: PurchaseValues; submitLabel: string;
+export function PurchaseForm({ action, suppliers, initial, submitLabel, askReason = false }: {
+  action: (fd: FormData) => Promise<Result<DupWarning>>; suppliers: string[]; initial: PurchaseValues; submitLabel: string; /** editing an existing purchase: ask why, for the change history */ askReason?: boolean;
 }) {
   const [v, setV] = useState(initial);
   const [dups, setDups] = useState<DupWarning["duplicates"]>([]);
@@ -103,6 +103,12 @@ export function PurchaseForm({ action, suppliers, initial, submitLabel }: {
           </Notice>
           <input type="hidden" name="confirm_duplicate" value="1" />
         </div>
+      )}
+      {askReason && (
+        <label className="block text-sm font-medium">Why are you changing this purchase?
+          <input name="reason" required minLength={2} maxLength={500} className="mt-1 block h-12 w-full rounded-2xl border border-taupe-soft bg-paper px-3 font-normal" placeholder="For example: found the receipt, shipping was wrong" />
+          <span className="mt-1 block text-xs font-normal text-taupe-deep">A few words. Kept with the change history, next to the before and after amounts.</span>
+        </label>
       )}
       <Submit size="lg" className="w-full">{dups.length ? "It's a separate purchase. Save anyway" : submitLabel}</Submit>
     </ActionForm>

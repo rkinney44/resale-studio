@@ -3,18 +3,20 @@ import { useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { Badge, Button, Card, CardTitle, Field, LinkButton, Notice, Select } from "@/components/ui";
 import type { CommitResult, FieldDef, ImportKind, ImportOptions, Mapping, ValidateResult } from "@/server/imports";
-import { checkImport, previewImport, runImport } from "../../actions";
+import { prepareUploads } from "@/lib/upload-client";
+import { checkImport, continueImport, previewImport, runImport } from "../../actions";
 
 type Preview = {
-  filename: string; headers: string[]; total: number; problems: string[];
+  fileId: string; steps: number; filename: string; headers: string[]; total: number; problems: string[];
   sample: { row: number; cells: Record<string, string> }[]; mapping: Mapping;
   dates: Record<string, { total: number; ambiguous: number; onlyMonthFirst: number; onlyDayFirst: number; twoDigitYears: number }>;
   sameFile: { id: string; when: string; imported: number }[];
 };
 type Checked = ValidateResult & { errorCsv: string | null };
 type Done = CommitResult & { errorCsv: string | null };
+type Choice = "skip" | "import";
 
-const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_BYTES = 25 * 1024 * 1024;
 const DATE_FIELD: Record<ImportKind, string | null> = { inventory: null, purchases: "date", sales: "sold_date" };
 
 function download(name: string, text: string) {
@@ -38,7 +40,8 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
   channels: { id: string; name: string; historical: boolean }[];
 }) {
   const [step, setStep] = useState<"upload" | "map" | "check" | "done">("upload");
-  const [text, setText] = useState("");
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [unfinished, setUnfinished] = useState<string | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [mapping, setMapping] = useState<Mapping>({});
   const [opts, setOpts] = useState<ImportOptions>({ dateStyle: "mdy", costsAre: "verified" });
@@ -55,17 +58,27 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
   const dateInfo = dateHeader && preview ? preview.dates[dateHeader] : undefined;
   const usesMoneyZero = (kind === "inventory" && canCost && !!mapping.cost) || (kind === "purchases" && !!mapping.merchandise);
 
-  function reset() { setStep("upload"); setText(""); setPreview(null); setChecked(null); setDone(null); setError(null); setOkSameFile(false); if (fileRef.current) fileRef.current.value = ""; }
+  const choices = opts.probable ?? {};
+  const choiceOf = (row: number): Choice | null => choices.rows?.[String(row)] ?? choices.all ?? null;
+  const undecided = checked ? checked.probable.filter((p) => !choiceOf(p.row)).length : 0;
+  const extra = checked ? checked.probable.filter((p) => choiceOf(p.row) === "import").length - checked.probable.filter((p) => p.choice === "import").length : 0;
+  const readyNow = checked ? checked.ready + extra : 0;
+  const setChoice = (row: number, c: Choice) => setOpts({ ...opts, probable: { ...choices, rows: { ...(choices.rows ?? {}), [String(row)]: c } } });
+  const setAll = (c: Choice) => setOpts({ ...opts, probable: { all: c, rows: {} } });
+
+  function reset() { setStep("upload"); setProgress(null); setUnfinished(null); setPreview(null); setChecked(null); setDone(null); setError(null); setOkSameFile(false); if (fileRef.current) fileRef.current.value = ""; }
 
   function onFile(file: File | undefined) {
     setError(null);
     if (!file) return;
-    if (file.size > MAX_BYTES) { setError("That file is larger than 4 MB. Split it into smaller files and import them one at a time."); return; }
+    if (file.size > MAX_BYTES) { setError("That file is larger than 25 MB. Split it into smaller files and import them one at a time."); return; }
     start(async () => {
-      const body = await file.text();
-      const res = await previewImport(kind, body, file.name);
+      // a big file goes straight to private storage first, so it never has to squeeze through one request
+      let fd = new FormData(); fd.set("file", file);
+      try { fd = await prepareUploads(fd); } catch (e) { setError(e instanceof Error ? e.message : "The upload didn't finish. Check your connection and try again."); return; }
+      const res = await previewImport(kind, fd);
       if (!res.ok) { setError(res.error); return; }
-      setText(body); setPreview(res.data); setMapping(res.data.mapping); setOkSameFile(false);
+      setPreview(res.data); setMapping(res.data.mapping); setOkSameFile(false);
       const historical = channels.find((c) => c.historical);
       setOpts({ dateStyle: "mdy", costsAre: "verified", alreadyShipped: false, defaultChannelId: null, ...(kind === "sales" && historical && /vinted/i.test(file.name) ? { defaultChannelId: historical.id, alreadyShipped: true } : {}) });
       setStep("map");
@@ -74,7 +87,7 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
   function runCheck() {
     setError(null);
     start(async () => {
-      const res = await checkImport(kind, text, mapping, opts);
+      const res = await checkImport(kind, preview!.fileId, mapping, opts);
       if (!res.ok) { setError(res.error); return; }
       setChecked(res.data); setStep("check");
     });
@@ -82,9 +95,21 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
   function commit() {
     setError(null);
     start(async () => {
-      const res = await runImport(kind, text, preview?.filename ?? "import.csv", mapping, opts);
-      if (!res.ok) { setError(res.error); return; }
-      setDone(res.data); setStep("done");
+      if (!preview) return;
+      const begun = await runImport(kind, preview.fileId, preview.filename ?? "import.csv", mapping, opts);
+      if (!begun.ok) { setError(begun.error); return; }
+      setProgress({ done: 0, total: begun.data.total });
+      // rows go in a step at a time; each step is saved whole before the next begins
+      for (let tries = 0; ;) {
+        const res = await continueImport(kind, preview.fileId, begun.data.batchId);
+        if (!res.ok) {
+          if (++tries < 3) continue; // a dropped connection: the step either saved or it didn't, so asking again is safe
+          setUnfinished(begun.data.batchId); setError(`${res.error} The import stopped partway. What was saved so far is listed under the import, where you can undo it.`); return;
+        }
+        tries = 0;
+        setProgress({ done: res.data.next, total: res.data.total });
+        if (res.data.done) { setDone(res.data); setStep("done"); setProgress(null); return; }
+      }
     });
   }
 
@@ -101,7 +126,14 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
         ))}
       </ol>
 
-      {error && <Notice tone="rose" title="That didn't work">{error}</Notice>}
+      {error && <Notice tone="rose" title="That didn't work">{error}{unfinished && <> <Link className="underline" href={`/data/imports/${unfinished}`}>See the import</Link></>}</Notice>}
+      {progress && (
+        <Card role="status" aria-live="polite">
+          <CardTitle>Importing…</CardTitle>
+          <p className="mt-1 text-charcoal-soft">{progress.done.toLocaleString()} of {progress.total.toLocaleString()} rows. Keep this page open until it finishes.</p>
+          <div className="mt-3 h-3 overflow-hidden rounded-full bg-taupe-soft" aria-hidden><div className="h-full rounded-full bg-sage-deep transition-all" style={{ width: `${progress.total ? Math.round((progress.done / progress.total) * 100) : 0}%` }} /></div>
+        </Card>
+      )}
 
       {step === "upload" && (
         <Card className="animate-rise">
@@ -113,7 +145,7 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
               className="block w-full rounded-2xl border border-dashed border-taupe bg-paper p-4 text-base file:mr-3 file:h-11 file:rounded-full file:border-0 file:bg-charcoal file:px-5 file:font-medium file:text-ivory" />
           </label>
           {busy && <p className="mt-3 text-charcoal-soft" role="status">Reading your file…</p>}
-          <p className="mt-3 text-sm text-taupe-deep">Up to 5,000 rows and 4 MB at a time.</p>
+          <p className="mt-3 text-sm text-taupe-deep">Up to 50,000 rows and 25 MB at a time. Long files are brought in a few thousand rows at a step, with a progress bar.</p>
         </Card>
       )}
 
@@ -121,7 +153,7 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
         <div className="space-y-4 animate-rise">
           {preview.sameFile.length > 0 && (
             <Notice tone="amber" title="You've imported this exact file before">
-              <p>On {new Date(preview.sameFile[0].when).toLocaleDateString()} it added {preview.sameFile[0].imported.toLocaleString()} {noun}. Importing it again is safe: rows that already went in are skipped, so nothing is doubled.</p>
+              <p>On {preview.sameFile[0].when} it added {preview.sameFile[0].imported.toLocaleString()} {noun}. Importing it again is safe: rows that already went in are skipped, so nothing is doubled.</p>
               <div className="mt-2"><Check checked={okSameFile} onChange={setOkSameFile} label="I understand, continue anyway" /></div>
               <p className="mt-2"><Link className="underline" href={`/data/imports/${preview.sameFile[0].id}`}>See that import</Link></p>
             </Notice>
@@ -222,7 +254,8 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
               <div className="rounded-2xl bg-taupe-soft p-3"><div className="font-display text-2xl tabular-nums">{checked.duplicates.toLocaleString()}</div><div className="text-sm">already imported</div></div>
               <div className={`rounded-2xl p-3 ${checked.failed ? "bg-rose-soft" : "bg-taupe-soft"}`}><div className="font-display text-2xl tabular-nums">{checked.failed.toLocaleString()}</div><div className="text-sm">need fixing</div></div>
             </div>
-            <p className="mt-3">{checked.ready ? <>Importing will add <strong>{checked.willCreate}</strong>.</> : "Nothing new would be added."} {checked.failed > 0 && "Rows that need fixing are left out; everything else still goes in."}</p>
+            <p className="mt-3">{readyNow ? <>Importing will add <strong>{extra ? `${readyNow.toLocaleString()} ${noun}` : checked.willCreate}</strong>.</> : "Nothing new would be added."} {checked.failed > 0 && (checked.review > 0 ? "Rows that can't be recorded are not dropped: they go to Needs review under Money, for you to deal with by hand. Everything else still goes in." : "Rows that need fixing are left out; everything else still goes in.")}</p>
+            {preview && preview.steps > 1 && <p className="mt-1 text-sm text-charcoal-soft">This is a long file, so it will be brought in over {preview.steps} steps. You&apos;ll see the progress, and the whole import can still be undone as one.</p>}
             {checked.notes.map((n) => <p key={n} className="mt-1 text-sm text-charcoal-soft">{n}</p>)}
           </Card>
 
@@ -240,13 +273,38 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
             </Card>
           )}
 
+          {checked.probable.length > 0 && (
+            <Card>
+              <CardTitle>{checked.probable.length === 1 ? "One row looks" : `${checked.probable.length.toLocaleString()} rows look`} like {checked.probable.length === 1 ? "one" : "ones"} you already have</CardTitle>
+              <p className="mt-1 text-sm text-charcoal-soft">These have no order number, so we can&apos;t be sure. We won&apos;t guess: choose for each one, or for all of them.</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button size="sm" variant={choices.all === "skip" ? "primary" : "secondary"} onClick={() => setAll("skip")}>Skip all (they&apos;re the same)</Button>
+                <Button size="sm" variant={choices.all === "import" ? "primary" : "secondary"} onClick={() => setAll("import")}>Import all anyway</Button>
+              </div>
+              <ul className="mt-3 divide-y divide-taupe-soft">
+                {checked.probable.slice(0, 200).map((p) => (
+                  <li key={p.row} className="flex flex-wrap items-center gap-3 py-2">
+                    <span className="min-w-0 flex-1"><span className="font-medium">Row {p.row}:</span> {p.summary}<span className="block text-sm text-charcoal-soft">{p.match}</span></span>
+                    <label className="shrink-0"><span className="sr-only">What to do with row {p.row}</span>
+                      <Select value={choiceOf(p.row) ?? ""} onChange={(e) => { if (e.target.value) setChoice(p.row, e.target.value as Choice); }}>
+                        <option value="">Choose…</option><option value="skip">Skip it</option><option value="import">Import anyway</option>
+                      </Select>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+              {checked.probable.length > 200 && <p className="mt-2 text-sm text-charcoal-soft">Showing the first 200. Use the buttons above to choose for all {checked.probable.length.toLocaleString()}.</p>}
+              {undecided > 0 && <p className="mt-2 text-sm font-medium" role="status">{undecided.toLocaleString()} still need{undecided === 1 ? "s" : ""} a choice before you can import.</p>}
+            </Card>
+          )}
+
           <Card>
             <CardTitle>Row by row</CardTitle>
             <ul className="mt-2 divide-y divide-taupe-soft text-sm">
               {checked.preview.map((p) => (
                 <li key={p.row} className="flex items-start gap-2 py-2">
                   <span className="w-14 shrink-0 text-taupe-deep">Row {p.row}</span>
-                  <Badge tone={p.status === "ready" ? "sage" : p.status === "duplicate" ? "neutral" : "rose"}>{p.status === "ready" ? "Ready" : p.status === "duplicate" ? "Skip" : "Fix"}</Badge>
+                  <Badge tone={p.status === "ready" ? "sage" : p.status === "duplicate" ? "neutral" : p.status === "error" ? "rose" : "amber"}>{p.status === "ready" ? "Ready" : p.status === "duplicate" ? "Skip" : p.status === "review" ? "Review" : p.status === "probable" ? "Choose" : "Fix"}</Badge>
                   <span className="min-w-0">{p.message}</span>
                 </li>
               ))}
@@ -255,7 +313,7 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
           </Card>
 
           <div className="flex flex-wrap gap-3">
-            <Button size="lg" onClick={commit} disabled={busy || checked.ready === 0}>{busy ? "Importing…" : `Import ${checked.ready.toLocaleString()} row${checked.ready === 1 ? "" : "s"}`}</Button>
+            <Button size="lg" onClick={commit} disabled={busy || undecided > 0 || (readyNow === 0 && checked.review === 0)}>{busy ? "Importing…" : `Import ${readyNow.toLocaleString()} row${readyNow === 1 ? "" : "s"}`}</Button>
             <Button variant="secondary" onClick={() => setStep("map")} disabled={busy}>Back</Button>
           </div>
         </div>
@@ -265,6 +323,7 @@ export function ImportWizard({ kind, title, noun, fields, canCost, channels }: {
         <div className="space-y-4 animate-pop">
           <Notice tone={done.imported ? "sage" : "amber"} title={done.imported ? "Import finished" : "Nothing new was imported"}>
             {done.imported.toLocaleString()} row{done.imported === 1 ? "" : "s"} imported, {done.duplicates.toLocaleString()} skipped as already imported, {done.failed.toLocaleString()} left out because {done.failed === 1 ? "it needs" : "they need"} fixing.
+            {done.review > 0 && <> {done.review.toLocaleString()} of those {done.review === 1 ? "is" : "are"} waiting in <Link className="underline" href="/money/exceptions">Needs review</Link>, so nothing was lost.</>}
           </Notice>
           <Card>
             <CardTitle>What was added</CardTitle>

@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { requireFin, can } from "@/lib/auth";
-import { Badge, EmptyState, Input, LinkButton, Money, Notice, PageHeader, Row } from "@/components/ui";
-import { costProgress, listPurchases, listUnmatchedDocuments } from "@/server/purchases";
-import { CostBadge } from "../money/_ui/bits";
+import { Badge, EmptyState, Input, LinkButton, Money, Notice, PageHeader, Row, Select } from "@/components/ui";
+import { costProgress, listPurchasesPage, listUnmatchedDocumentsPage } from "@/server/purchases";
+import { CostBadge, Pager } from "../money/_ui/bits";
 import { fmtDay } from "../money/_ui/format";
 
 export const metadata = { title: "Purchases" };
@@ -15,16 +15,18 @@ function ReturnNote({ eligible, days, deadline }: { eligible: boolean; days: num
   return null;
 }
 
-export default async function PurchasesPage({ searchParams }: { searchParams: Promise<{ q?: string }> }) {
+export default async function PurchasesPage({ searchParams }: { searchParams: Promise<{ q?: string; show?: string; page?: string; deleted?: string }> }) {
   const ctx = await requireFin();
-  const { q } = await searchParams;
-  const { rows, progress, loose } = await ctx.db(async (tx) => ({ rows: await listPurchases(tx, { q }), progress: await costProgress(tx), loose: (await listUnmatchedDocuments(tx)).length }));
+  const sp = await searchParams; const q = sp.q;
+  const { list, progress, loose } = await ctx.db(async (tx) => ({ list: await listPurchasesPage(tx, { q, show: sp.show, page: sp.page }), progress: await costProgress(tx), loose: (await listUnmatchedDocumentsPage(tx, { pageSize: 1 })).total }));
+  const rows = list.rows;
   const write = can(ctx, "finance");
   const closing = rows.filter((r) => r.return_eligible && r.return_days_left !== null && r.return_days_left >= 0 && r.return_days_left <= 7);
   return (
     <div>
       <PageHeader title="Purchases" subtitle="Hauls, receipts and what things cost" action={write ? <LinkButton href="/purchases/new">New purchase</LinkButton> : undefined} />
 
+      {sp.deleted && <div className="mb-4 animate-pop"><Notice tone="sage">Purchase deleted. The change history keeps what it was and why.</Notice></div>}
       {closing.length > 0 && (
         <div className="mb-4"><Notice tone="amber" title={`${closing.length === 1 ? "A return window is" : `${closing.length} return windows are`} closing soon`}>
           {closing.map((c) => <div key={c.id}><Link className="underline" href={`/purchases/${c.id}`}>{c.supplier_name ?? c.lot_code}</Link>: return by {fmtDay(c.return_deadline)}</div>)}
@@ -42,13 +44,14 @@ export default async function PurchasesPage({ searchParams }: { searchParams: Pr
         </Link>
       </div>
 
-      <form method="get" className="mb-4 flex gap-2" role="search">
-        <Input name="q" defaultValue={q ?? ""} placeholder="Search by supplier or note" aria-label="Search purchases" />
+      <form method="get" className="mb-4 flex flex-wrap gap-2" role="search">
+        <Input name="q" defaultValue={q ?? ""} placeholder="Search by supplier or note" aria-label="Search purchases" className="min-w-40 flex-1" />
+        <Select name="show" defaultValue={sp.show ?? ""} aria-label="Which purchases" className="w-auto min-w-40 flex-1 sm:flex-none"><option value="">Every purchase</option><option value="unknown">Cost unknown</option><option value="estimated">Cost is a best guess</option><option value="no_receipt">No receipt attached</option><option value="returnable">Can still be returned</option></Select>
         <button type="submit" className="h-12 shrink-0 rounded-full border border-taupe-soft bg-paper px-5 font-medium">Search</button>
       </form>
 
       {rows.length === 0 ? (
-        q ? <EmptyState title="Nothing matches that search" body="Try a supplier name, or clear the search to see everything." action={<LinkButton variant="secondary" href="/purchases">Show all purchases</LinkButton>} />
+        q || sp.show ? <EmptyState title="Nothing matches that search" body="Try a supplier name, or clear the search to see everything." action={<LinkButton variant="secondary" href="/purchases">Show all purchases</LinkButton>} />
           : <EmptyState title="No purchases yet" body="Record a haul so each item can carry its real cost. If you don't know what you paid, that's fine: you can say so." action={write ? <LinkButton href="/purchases/new">Record a purchase</LinkButton> : undefined} />
       ) : (
         <ul className="space-y-2">
@@ -75,6 +78,7 @@ export default async function PurchasesPage({ searchParams }: { searchParams: Pr
           ))}
         </ul>
       )}
+      <Pager base="/purchases" page={list.page} pages={list.pages} total={list.total} pageSize={list.pageSize} noun="purchase" params={{ q, show: sp.show }} />
     </div>
   );
 }

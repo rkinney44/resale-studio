@@ -1,10 +1,11 @@
 import { can, requireFin } from "@/lib/auth";
 import { Badge, Card, EmptyState, Notice, PageHeader, Row, SectionTitle } from "@/components/ui";
 import { aiConfigured } from "@/server/ai";
-import { listUnmatchedDocuments } from "@/server/purchases";
+import { listUnmatchedDocumentsPage } from "@/server/purchases";
 import { uploadReceiptAction } from "../actions";
 import { UploadReceipt } from "../_ui/upload-receipt";
 import { fmtMoment } from "../../money/_ui/format";
+import { Pager } from "../../money/_ui/bits";
 
 export const metadata = { title: "Receipts" };
 
@@ -13,9 +14,11 @@ const STATUS: Record<string, { label: string; tone: "amber" | "neutral" | "sage"
   failed: { label: "Couldn't be read. Type it in", tone: "neutral" }, not_configured: { label: "Type in the details", tone: "neutral" }, verified: { label: "Checked", tone: "sage" },
 };
 
-export default async function ReceiptsPage() {
+export default async function ReceiptsPage({ searchParams }: { searchParams?: Promise<{ page?: string }> } = {}) {
   const ctx = await requireFin();
-  const docs = await ctx.db((tx) => listUnmatchedDocuments(tx));
+  const sp = (await searchParams) ?? {};
+  const list = await ctx.db((tx) => listUnmatchedDocumentsPage(tx, { page: sp.page }));
+  const docs = list.rows;
   const write = can(ctx, "finance"); const ai = aiConfigured();
   return (
     <div className="mx-auto max-w-2xl">
@@ -37,6 +40,7 @@ export default async function ReceiptsPage() {
             <Badge tone={s.tone}>{s.label}</Badge>
           </Row></li>); })}</ul>
       )}
+      <Pager base="/purchases/receipts" page={list.page} pages={list.pages} total={list.total} pageSize={list.pageSize} noun="receipt" />
     </div>
   );
 }

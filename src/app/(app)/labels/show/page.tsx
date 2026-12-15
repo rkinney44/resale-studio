@@ -1,8 +1,9 @@
 import { requireUser } from "@/lib/auth";
+import { fmtDay } from "@/lib/time";
 import { UserError } from "@/server/core";
 import { Badge, Card, EmptyState, LinkButton, Notice, PageHeader, Row, SectionTitle } from "@/components/ui";
 import { STICKER_FORMATS, getLabelSettings, loadShowLabels, showsForLabels, type ShowLabel } from "@/server/labels";
-import { PrintPanel } from "../print-panel";
+import { TrackedPrint } from "../print-panel";
 import { formatOptions } from "../formats";
 
 export const metadata = { title: "Show labels" };
@@ -27,7 +28,7 @@ export default async function ShowLabelsPage({ searchParams }: { searchParams: P
         {s && s.labels.length === 0 && <EmptyState title="This show has no items yet" body="Add items to the show's lineup, then print their numbers." action={<LinkButton href="/live">Go to Live Shows</LinkButton>} />}
         {s && s.labels.length > 0 && (
           <>
-            <Card><PrintPanel path="/api/labels/show" params={{ show: showId }} formats={formatOptions(STICKER_FORMATS)} defaults={settings} count={s.labels.length} noun="show label" /></Card>
+            <Card><TrackedPrint request={{ kind: "show", showId }} formats={formatOptions(STICKER_FORMATS)} defaults={settings} count={s.labels.length} noun="show label" /></Card>
             <SectionTitle>What will print</SectionTitle>
             <p className="-mt-1 mb-2 text-sm text-charcoal-soft">A big number for the camera, plus the item&rsquo;s own code so it still scans.</p>
             <div className="space-y-2">
@@ -50,7 +51,7 @@ export default async function ShowLabelsPage({ searchParams }: { searchParams: P
         : <div className="space-y-2">{shows.map((x) => (
             <Row key={x.id} href={`/labels/show?show=${x.id}`}>
               <div className="min-w-0 flex-1"><div className="truncate font-medium">{x.title}</div>
-                <div className="text-sm text-charcoal-soft">{x.items} {x.items === 1 ? "item" : "items"}{x.scheduled_at ? ` · ${x.scheduled_at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : ""}</div></div>
+                <div className="text-sm text-charcoal-soft">{x.items} {x.items === 1 ? "item" : "items"}{x.scheduled_at ? ` · ${fmtDay(x.scheduled_at)}` : ""}</div></div>
               <Badge tone={x.status === "live" ? "rose" : x.status === "ready" ? "sage" : "neutral"}>{x.status === "planning" ? "Planning" : x.status === "ready" ? "Ready" : "Live now"}</Badge>
             </Row>))}</div>}
     </div>

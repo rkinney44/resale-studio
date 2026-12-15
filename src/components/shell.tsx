@@ -3,6 +3,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Home, ScanLine, Plus, Package, Shirt, Menu } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { PendingWork } from "@/components/offline/pending-work";
 
 const TABS = [
   { href: "/", label: "Home", Icon: Home },
@@ -41,8 +42,11 @@ export function Shell({ children, name, badge }: { children: React.ReactNode; na
           <Link href="/" className="font-display text-xl">Resale Studio</Link>
           <Link href="/more" aria-label="More" className="flex h-11 w-11 items-center justify-center rounded-full hover:bg-taupe-soft/60"><Menu className="h-6 w-6" strokeWidth={1.75} /></Link>
         </div>
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 pb-28 pt-4 sm:px-6 lg:pb-10 lg:pt-8">{children}</main>
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 pb-36 pt-4 sm:px-6 lg:pb-24 lg:pt-8">{children}</main>
       </div>
+
+      {/* work waiting to reach the server (photos, scans). Pinned above the tab bar on phones, bottom right on desktop; shows nothing when empty */}
+      <PendingWork floating />
 
       {/* mobile tab bar */}
       <nav className="no-print safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-taupe-soft bg-paper/95 backdrop-blur lg:hidden" aria-label="Main">

@@ -1,17 +1,19 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { format } from "date-fns";
 import { MapPin } from "lucide-react";
 import { can, requireUser } from "@/lib/auth";
 import { fileUrls } from "@/lib/storage";
+import { fmtDate, fmtDateTime } from "@/lib/time";
+import { PhotoView } from "@/components/offline/photo-view";
 import { Badge, Card, CardTitle, LinkButton, Money, Notice, PageHeader, SectionTitle } from "@/components/ui";
-import { getItemDetail, intakeSuggestions, listLocations, normalizeItemCode, searchProducts } from "@/server/inventory";
+import { getItemDetail, getProductPick, intakeSuggestions, listLocations, normalizeItemCode, searchProducts } from "@/server/inventory";
 import { MEASUREMENT_HINTS, allowedStatusChanges, conditionLabel, statusLabel, statusTone } from "../shared";
-import { AddPhotos, CostForm, EditDetails, LinkProduct, MoveItem, StatusActions } from "./item-client";
+import { AddPhotos, CostForm, EditDetails, LinkProduct, MoveItem, SetSize, StatusActions } from "./item-client";
 
 export const metadata = { title: "Item" };
 
-const day = (d: Date | string | null | undefined) => (d ? format(new Date(d), "MMM d, yyyy") : null);
+// every date on this page is shown in the owner's time zone, wherever the server runs
+const day = (d: Date | string | null | undefined) => (d ? fmtDate(d) : null);
 const LISTING_STATUS: Record<string, string> = { draft: "Draft", ready: "Ready to post", active: "Live", sold: "Sold here", ended: "Ended", delist_needed: "Needs to come down" };
 const ORDER_STATUS: Record<string, string> = { awaiting_fulfillment: "Waiting to be picked", picked: "Picked, ready to pack", packed: "Packed, ready to ship", shipped: "Shipped", delivered: "Delivered", returned: "Returned", refunded: "Refunded", canceled: "Canceled" };
 const MOVE_REASON: Record<string, string> = { move: "Moved", batch: "Shelved with its batch", recovery: "Shelved while getting organized", donated: "Donated", disposed: "Disposed", audit: "Found during a count", pick: "Picked for an order" };
@@ -37,14 +39,18 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
       d,
       locations: await listLocations(tx),
       link: needsProduct ? { recent: await searchProducts(tx, "", 5), ...(await intakeSuggestions(tx)) } : null,
+      // a product is set but this piece has no size yet: offer that product's sizes right on the page
+      sizes: canEdit && d.item.product_id && !d.item.size ? (await getProductPick(tx, d.item.product_id))?.variants ?? [] : null,
     };
   });
   if (!data) notFound();
-  const { d, locations, link } = data;
+  const { d, locations, link, sizes } = data;
   const item = d.item;
   if (item.status === "reserved_label") redirect(`/recovery?label=${item.item_code}`);
 
-  const photoUrls = await fileUrls(d.photos.map((p) => p.storage_path));
+  // the tap-through link opens the untouched original; the tile shows the viewable copy (a JPEG made from a HEIC) when there is one
+  const allUrls = await fileUrls([...d.photos.map((p) => p.storage_path), ...d.photos.map((p) => p.display_path)]);
+  const photoUrls = allUrls.slice(0, d.photos.length), displayUrls = allUrls.slice(d.photos.length);
   const canMove = ctx.profile.role !== "accountant";
   const sold = item.status === "sold";
   const gone = ["shipped", "donated", "disposed", "removed"].includes(item.status);
@@ -53,6 +59,19 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
   const quick = (item.quick_attrs ?? {}) as Record<string, string>;
   const statusOptions = canEdit ? allowedStatusChanges(item.status) : [];
   const details = [item.brand ?? quick.brand, item.size || quick.size, item.color, item.pattern, item.style].filter(Boolean).join(" · ");
+
+  // "What this piece still needs": each one is a single tap to the place it gets fixed. Only things this person can fix are listed,
+  // and cost is only ever mentioned to people cleared for financials. Nothing here is required before the piece can be shelved or sold.
+  const here = ["in_stock", "processing", "listed", "reserved", "returned", "sold"].includes(item.status);
+  const needs: { key: string; label: string; hint: string; href: string }[] = [];
+  if (here && !gone) {
+    if (!item.location_code && canMove) needs.push({ key: "bin", label: "Put it on a shelf", hint: "Scan or pick a bin so it can be found later.", href: "#where" });
+    // a sold piece only needs finding: photos, product and size are for getting it listed, which is behind it now
+    if (!sold && d.photos.length === 0 && can(ctx, "photo")) needs.push({ key: "photo", label: "Take its photos", hint: "Opens the camera steps for this piece.", href: `/photo/${item.item_code}` });
+    if (!sold && !item.product_id && canEdit) needs.push({ key: "product", label: "Match it to a product", hint: "Fills in brand, size and color in one go.", href: "#product" });
+    if (!sold && item.product_id && !item.size && canEdit) needs.push({ key: "size", label: "Add its size", hint: "Pick the size and color for this piece.", href: "#size" });
+    if (d.finance && d.finance.cost.cost_status === "unknown" && ctx.isAdmin) needs.push({ key: "cost", label: "Fill in what it cost", hint: "Unknown isn't the same as free.", href: "#cost" });
+  }
 
   return (
     <div className="space-y-4">
@@ -66,7 +85,7 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
       </div>
 
       {/* Where it physically is. For a sold item this is the whole point of the page, so it comes first and it's big. */}
-      <Card className={sold ? "border-amber bg-amber-soft" : undefined}>
+      <Card id="where" className={`scroll-mt-4 ${sold ? "border-amber bg-amber-soft" : ""}`}>
         {sold && <p className="mb-1 font-semibold text-[#8a6420]">Sold. Go get it from:</p>}
         {!sold && <CardTitle className="mb-1">Where it is</CardTitle>}
         {item.location_code ? (
@@ -96,26 +115,43 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
         {canMove && !gone && <div className="mt-4"><MoveItem itemId={item.id} hasLocation={!!item.location_code} locations={locations} /></div>}
       </Card>
 
+      {needs.length > 0 && (
+        <Card className="bg-blush-soft/60" data-testid="item-needs">
+          <CardTitle className="mb-1">{needs.length === 1 ? "One thing left for this piece" : `${needs.length} things left for this piece`}</CardTitle>
+          <ul className="space-y-2">
+            {needs.map((x) => (
+              <li key={x.key}>
+                <Link href={x.href} className="flex min-h-14 items-center justify-between gap-3 rounded-2xl border border-taupe-soft/70 bg-paper px-4 py-2 hover:border-taupe active:scale-[0.99]">
+                  <span className="min-w-0"><span className="block font-medium">{x.label}</span><span className="block text-sm text-charcoal-soft">{x.hint}</span></span>
+                  <span aria-hidden className="shrink-0 text-xl text-taupe-deep">›</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-xs text-taupe-deep">None of these hold anything up. Do them whenever it suits.</p>
+        </Card>
+      )}
+
       {/* Photos */}
-      <Card>
+      <Card id="photos" className="scroll-mt-4">
         <CardTitle className="mb-3">Photos</CardTitle>
         {d.photos.length ? (
           <ul className="-mx-1 flex snap-x gap-2 overflow-x-auto px-1 pb-2">
             {d.photos.map((p, i) => (
               <li key={p.id} className="w-[70%] shrink-0 snap-start sm:w-64">
                 <a href={photoUrls[i] ?? "#"} target="_blank" rel="noreferrer" className="block aspect-square overflow-hidden rounded-2xl bg-ivory-deep">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={photoUrls[i] ?? ""} alt={`${item.display_name}, photo ${i + 1} of ${d.photos.length}`} loading={i ? "lazy" : "eager"} className="h-full w-full object-cover" />
+                  <PhotoView src={photoUrls[i]} displaySrc={displayUrls[i]} needsDisplayCopy={p.needs_display_copy} alt={`${item.display_name}, photo ${i + 1} of ${d.photos.length}`} loading={i ? "lazy" : "eager"} />
                 </a>
               </li>
             ))}
           </ul>
         ) : <p className="mb-3 text-charcoal-soft">No photos of this item yet.</p>}
+        {d.photos.length >= 60 && <p className="mb-2 text-xs text-taupe-deep">Showing the first 60 photos.</p>}
         {can(ctx, "photo") && <AddPhotos code={item.item_code} />}
       </Card>
 
       {/* Product */}
-      <Card>
+      <Card id="product" className="scroll-mt-4">
         <CardTitle className="mb-1">Product</CardTitle>
         {item.product_id ? (
           <Link href={`/products/${item.product_id}`} className="flex min-h-11 items-center justify-between gap-3">
@@ -152,6 +188,12 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
             </Fact>
           )}
         </dl>
+        {canEdit && sizes && item.product_id && !["shipped", "donated", "disposed", "removed"].includes(item.status) && (
+          <div id="size" className="mt-3 scroll-mt-4">
+            <p className="mb-2 text-sm font-medium text-charcoal-soft">This piece has no size yet</p>
+            <SetSize itemId={item.id} code={item.item_code} productId={item.product_id} variants={sizes} />
+          </div>
+        )}
         {canEdit && (
           <div className="mt-3">
             <EditDetails itemId={item.id} code={item.item_code} hints={MEASUREMENT_HINTS[item.photo_template ?? "general"] ?? MEASUREMENT_HINTS.general}
@@ -177,7 +219,7 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
 
       {/* Cost: only for people cleared to see money */}
       {d.finance && (
-        <Card>
+        <Card id="cost" className="scroll-mt-4">
           <div className="mb-1 flex items-center justify-between gap-2">
             <CardTitle>What it cost</CardTitle>
             <Badge tone={COST_BADGE[d.finance.cost.cost_status].tone}>{COST_BADGE[d.finance.cost.cost_status].label}</Badge>
@@ -249,6 +291,7 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
 
       {/* Movement history */}
       <SectionTitle>Where it&apos;s been</SectionTitle>
+      {d.movements.length >= 40 && <p className="-mt-1 mb-2 text-xs text-taupe-deep">Showing the 40 most recent moves.</p>}
       {d.movements.length ? (
         <ol className="space-y-2">
           {d.movements.map((m) => (
@@ -257,7 +300,7 @@ export default async function ItemPage({ params }: { params: Promise<{ code: str
                 <span className="block font-medium">{m.from_code ?? "Not shelved"} → {m.to_code ?? "Off the shelf"}</span>
                 <span className="block text-charcoal-soft">{MOVE_REASON[m.reason] ?? "Moved"}{m.moved_by_name ? ` by ${m.moved_by_name}` : ""}</span>
               </span>
-              <time className="shrink-0 text-taupe-deep" dateTime={new Date(m.moved_at).toISOString()}>{format(new Date(m.moved_at), "MMM d, h:mm a")}</time>
+              <time className="shrink-0 text-taupe-deep" dateTime={new Date(m.moved_at).toISOString()}>{fmtDateTime(m.moved_at)}</time>
             </li>
           ))}
         </ol>

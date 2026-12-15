@@ -1,8 +1,9 @@
+import Link from "next/link";
 import { requireFin } from "@/lib/auth";
 import { fmtCents, parseCents } from "@/lib/money";
 import { Button, Card, CardTitle, Field, Input, Notice, PageHeader, Progress, SectionTitle, Select, Stat } from "@/components/ui";
 import { UserError } from "@/server/core";
-import { evaluatePurchase, getPurchasing, planningPickers, RULES, type Evaluation, type History } from "@/server/planning";
+import { evaluatePurchase, getPurchasing, PICKER_CAP, planningPickers, RULES, similarItems, type Evaluation, type History } from "@/server/planning";
 import { ActionForm } from "../_home/action-form";
 import { saveBudgetAction } from "./actions";
 
@@ -34,12 +35,18 @@ function HistoryCard({ title, h, empty }: { title: string; h: History; empty: st
 export default async function PlanningPage({ searchParams }: { searchParams: Promise<SP> }) {
   const ctx = await requireFin();
   const sp = await searchParams;
-  const f = { product: one(sp.product), brand: one(sp.brand), category: one(sp.category), supplier: one(sp.supplier), qty: one(sp.qty), cost: one(sp.cost), price: one(sp.price) };
+  const f = { product: one(sp.product), brand: one(sp.brand), category: one(sp.category), supplier: one(sp.supplier), qty: one(sp.qty), cost: one(sp.cost), price: one(sp.price), pq: one(sp.pq).slice(0, 100), after: one(sp.after) };
+  const match = { productId: UUID.test(f.product) ? f.product : null, brand: f.brand, category: f.category };
+  const moreHref = (after: string | null) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries({ product: f.product, brand: f.brand, category: f.category, supplier: f.supplier, qty: f.qty, cost: f.cost, price: f.price, pq: f.pq, after: after ?? "" })) if (v) qs.set(k, v);
+    return `/planning?${qs.toString()}#similar`;
+  };
   const asked = f.qty !== "" || f.cost !== "" || f.price !== "";
   const isOwner = ctx.profile.role === "owner";
 
-  const { pickers, settings, result, problem } = await ctx.db(async (tx) => {
-    const pickers = await planningPickers(tx);
+  const { pickers, settings, result, problem, similar } = await ctx.db(async (tx) => {
+    const pickers = await planningPickers(tx, { q: f.pq, keep: match.productId });
     const settings = await getPurchasing(tx);
     let result: Evaluation | null = null, problem: string | null = null;
     if (asked) {
@@ -53,7 +60,7 @@ export default async function PlanningPage({ searchParams }: { searchParams: Pro
         } catch (e) { if (e instanceof UserError) problem = e.message; else throw e; }
       }
     }
-    return { pickers, settings, result, problem };
+    return { pickers, settings, result, problem, similar: result && result.matchedBy !== "none" ? await similarItems(tx, match, { after: f.after }) : null };
   });
   const r = result;
 
@@ -68,8 +75,14 @@ export default async function PlanningPage({ searchParams }: { searchParams: Pro
             <Field label="A product you already carry" hint="Optional. If you pick one, brand and category are ignored.">
               <Select name="product" defaultValue={f.product}><option value="">Not one in particular</option>{pickers.products.map((p) => <option key={p.id} value={p.id}>{[p.brand, p.name].filter(Boolean).join(" · ")}</option>)}</Select>
             </Field>
+            {(pickers.productsTotal > pickers.products.length || f.pq) && (
+              <Field label="Narrow the product list" hint={pickers.productsTotal > pickers.products.length ? `Showing ${pickers.products.length} of ${pickers.productsTotal.toLocaleString("en-US")} products. Type part of a name or brand, then tap Take a look to shorten the list.` : `${pickers.productsTotal.toLocaleString("en-US")} products match.`}>
+                <Input name="pq" defaultValue={f.pq} placeholder="Part of a name or brand" autoComplete="off" />
+              </Field>
+            )}
             <Field label="Supplier" hint="Optional.">
               <Select name="supplier" defaultValue={f.supplier}><option value="">Not sure yet</option>{pickers.suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</Select>
+              {pickers.suppliersTotal > pickers.suppliers.length && <span className="mt-1 block text-xs text-taupe-deep">Showing the first {PICKER_CAP} of {pickers.suppliersTotal.toLocaleString("en-US")} suppliers, A to Z.</span>}
             </Field>
             <Field label="Brand"><Input name="brand" defaultValue={f.brand} list="brands" placeholder="Free People" autoComplete="off" /></Field>
             <Field label="Category"><Input name="category" defaultValue={f.category} list="categories" placeholder="Dresses" autoComplete="off" /></Field>
@@ -119,6 +132,25 @@ export default async function PlanningPage({ searchParams }: { searchParams: Pro
                   <div><dt className="text-taupe-deep">What you paid</dt><dd className="tabular-nums">{fmtCents(r.similar.knownCostCents)}{r.similar.unknownCostUnits ? `, plus ${r.similar.unknownCostUnits} with cost unknown` : ""}</dd></div>
                 </dl>
               ))}
+              {similar && similar.total > 0 && (
+                <div id="similar" className="mt-3 scroll-mt-4 border-t border-taupe-soft/70 pt-2">
+                  <p className="text-sm text-charcoal-soft">{similar.items.length < similar.total || f.after ? `Showing ${similar.items.length} of the ${similar.total.toLocaleString("en-US")} on hand, longest-waiting first.` : `All ${similar.total.toLocaleString("en-US")} on hand, longest-waiting first.`}</p>
+                  <ul className="mt-1 divide-y divide-taupe-soft/70 text-sm">
+                    {similar.items.map((i) => (
+                      <li key={i.id}>
+                        <Link href={`/inventory/${i.item_code}`} className="flex min-h-11 items-center justify-between gap-3 py-1.5">
+                          <span className="min-w-0 truncate">{i.item_code} · {i.display_name}{i.size ? ` · ${i.size}` : ""}{i.color ? ` · ${i.color}` : ""}</span>
+                          <span className="shrink-0 tabular-nums text-charcoal-soft">{i.age_days} days · {i.location_code ?? "no shelf"}</span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="mt-2 flex flex-wrap gap-3 text-sm">
+                    {f.after && <Link href={moreHref(null)} className="underline">Back to the longest-waiting</Link>}
+                    {similar.next && <Link href={moreHref(similar.next)} className="inline-flex min-h-11 items-center rounded-full border border-taupe-soft bg-paper px-4 font-medium hover:bg-ivory-deep">Show more</Link>}
+                  </div>
+                </div>
+              )}
             </Card>
             <HistoryCard title="How similar pieces have done" h={r.history} empty={r.matchedBy === "none" ? "Nothing to compare with yet." : "Not enough history: you haven't had any of these before."} />
             {r.supplier && <HistoryCard title={`${r.supplier.name} so far`} h={r.supplier} empty="Not enough history: nothing from this supplier is recorded yet." />}

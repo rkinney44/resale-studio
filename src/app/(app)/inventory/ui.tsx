@@ -1,6 +1,6 @@
 "use client";
 // Small client pieces shared by the inventory, add, scan and Get Organized screens.
-import { prepareUploads } from "@/lib/upload-client";
+import { enqueuePhoto, getQueue, settled } from "@/lib/offline";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { Camera, Check, ImagePlus, MapPin, Search, X } from "lucide-react";
@@ -9,7 +9,7 @@ import { classifyScan } from "@/lib/codes";
 import { Button, Field, Input } from "@/components/ui";
 import { Scanner } from "@/components/scanner";
 import type { ProductPick } from "@/server/inventory";
-import { checkBinAction, productPickAction, searchProductsAction, uploadItemPhotos, type NewProductDraft } from "./actions";
+import { checkBinAction, productPickAction, searchProductsAction, type NewProductDraft } from "./actions";
 import { PHOTO_TEMPLATES } from "./shared";
 
 export type Variant = { id: string; size: string; color: string };
@@ -125,17 +125,22 @@ export function PhotoInput({ files, onChange, max = 8 }: { files: File[]; onChan
   );
 }
 
-/** Upload photos one at a time so a slow connection or one bad file never loses the rest. Returns how many failed and why. */
+/**
+ * Save photos for an item through the waiting-work queue: each one is first kept on this device, then uploaded, so a slow
+ * or dropped connection never loses a photo and nothing has to be added again. Returns how many reached the server now;
+ * `failed` counts the ones still waiting (they finish by themselves) or refused, with the reason in `error`.
+ */
 export async function uploadPhotosFor(code: string, files: File[], onProgress?: (done: number, total: number) => void): Promise<{ saved: number; failed: number; error: string | null }> {
   let saved = 0, failed = 0, error: string | null = null;
   for (let i = 0; i < files.length; i++) {
     onProgress?.(i, files.length);
-    const fd = new FormData();
-    fd.set("code", code); fd.append("photos", files[i]);
     try {
-      const r = await uploadItemPhotos(await prepareUploads(fd));
-      if (r.ok) saved += r.data.saved; else { failed++; error = r.error; }
-    } catch { failed++; error = "A photo didn't upload. Check your connection and add it again from the item's page."; }
+      const job = await enqueuePhoto({ file: files[i], itemCode: code, shot: "other", shotLabel: "Photo", source: "inventory" });
+      const state = await settled(job.id, 60_000);
+      if (state === "sent") saved++;
+      else if (state === "failed") { failed++; error = `${getQueue().snapshot().jobs.find((j) => j.id === job.id)?.lastError ?? "A photo couldn't be saved."} It's still on this device: open Photos to see the waiting list.`; }
+      else { failed++; error = "No connection right now. The photo is kept on this device and will upload by itself when you're back online. You don't need to add it again."; }
+    } catch (e) { failed++; error = e instanceof Error && e.name === "QueueFullError" ? `${e.message} This photo was NOT saved.` : "A photo couldn't be kept on this device, so it wasn't saved. Please add it again from the item's page."; }
   }
   onProgress?.(files.length, files.length);
   return { saved, failed, error };
@@ -251,7 +256,7 @@ export function VariantPicker({ variants, value, onChange, sizes }: {
   return (
     <div className="space-y-3">
       {variants.length > 0 && (
-        <Chips label="Sizes and colors this product already has" options={variants.slice(0, 40).map((v) => ({ value: v.id, label: label(v) }))} value={value.variantId}
+        <Chips label={variants.length > 40 ? `Sizes and colors this product already has (first 40 of ${variants.length}; type below for the others)` : "Sizes and colors this product already has"} options={variants.slice(0, 40).map((v) => ({ value: v.id, label: label(v) }))} value={value.variantId}
           onChange={(id) => { const v = variants.find((x) => x.id === id); onChange(v ? { variantId: v.id, size: v.size, color: v.color } : { variantId: null, size: "", color: "" }); }} />
       )}
       <div className="grid grid-cols-2 gap-3">

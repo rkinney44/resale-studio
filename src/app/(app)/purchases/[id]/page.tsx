@@ -5,7 +5,7 @@ import { fileUrls } from "@/lib/storage";
 import { cn } from "@/lib/cn";
 import { Badge, Card, CardTitle, EmptyState, Field, Input, LinkButton, Money, Notice, PageHeader, SectionTitle, Thumb } from "@/components/ui";
 import { getPurchase, previewAllocation, type AllocationMethod } from "@/server/purchases";
-import { applyAllocationAction, attachItemsAction, overrideItemCostAction, uploadReceiptAction } from "../actions";
+import { applyAllocationAction, attachItemsAction, overrideItemCostAction, uploadReceiptAction, deletePurchaseAction } from "../actions";
 import { AttachItems } from "../_ui/attach-items";
 import { UploadReceipt } from "../_ui/upload-receipt";
 import { ActionForm, Submit } from "../../money/_ui/action-form";
@@ -204,8 +204,23 @@ export default async function PurchasePage({ params, searchParams }: { params: P
         })}
       </ul>
       {write && (
-        <Card className="mt-3"><UploadReceipt action={uploadReceiptAction.bind(null, id)} compact />
+        <Card className="mt-3"><UploadReceipt action={uploadReceiptAction.bind(null, id)} lotId={id} compact />
         </Card>
+      )}
+      {write && (
+        <details className="mt-6 rounded-[var(--radius-card)] border border-taupe-soft/70 bg-paper p-3">
+          <summary className="flex min-h-11 cursor-pointer items-center text-sm text-charcoal-soft">Entered by mistake? Delete this purchase</summary>
+          {items.length > 0 ? (
+            <p className="pb-2 text-sm">This purchase still has {items.length} {items.length === 1 ? "item" : "items"} in it, so it can&apos;t be deleted yet. Use &quot;Remove from this purchase&quot; on each item above first (the items stay in your inventory), then come back here.</p>
+          ) : (
+            <ActionForm action={deletePurchaseAction.bind(null, id)} className="space-y-3 pb-2">
+              <p className="text-sm">It has no items, so it can be deleted. Its receipts go back to the list of receipts to match, and any bank line matched to it goes back to waiting. The change history keeps the purchase and your reason.</p>
+              <label className="block text-sm font-medium">Why are you deleting it?
+                <input name="reason" required minLength={2} maxLength={500} className="mt-1 block h-12 w-full rounded-2xl border border-taupe-soft bg-paper px-3 font-normal" placeholder="For example: entered the same haul twice" /></label>
+              <Submit variant="danger" className="w-full" confirm="Delete this purchase?">Delete this purchase</Submit>
+            </ActionForm>
+          )}
+        </details>
       )}
     </div>
   );

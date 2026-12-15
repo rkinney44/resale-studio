@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { Check } from "lucide-react";
 import { Card, Notice } from "@/components/ui";
 import { cn } from "@/lib/cn";
-import { PrintPanel, type FormatOption } from "../print-panel";
+import { TrackedPrint, type FormatOption } from "../print-panel";
 
 export type PickGroup = { title: string; spots: { code: string; name: string | null }[] };
 
@@ -41,7 +41,7 @@ export function BinPicker({ groups, preselected, formats, defaults }: { groups: 
         <Card className="border-taupe">
           {codes.length === 0 ? <p className="text-center text-charcoal-soft">Tap the shelves and bins you need labels for.</p>
             : tooMany ? <Notice tone="amber">That&rsquo;s a lot at once. Print one shelving unit at a time.</Notice>
-            : <PrintPanel path="/api/labels/locations" params={{ codes: codes.join(",") }} formats={formats} defaults={defaults} count={codes.length} />}
+            : <TrackedPrint request={{ kind: "location", codes }} formats={formats} defaults={defaults} count={codes.length} noun="shelf and bin label" />}
         </Card>
       </div>
     </div>

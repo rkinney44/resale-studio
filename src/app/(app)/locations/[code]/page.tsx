@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ClipboardCheck, Printer } from "lucide-react";
 import { requireUser, can } from "@/lib/auth";
 import { fileUrls } from "@/lib/storage";
+import { fmtDate, fmtDay } from "@/lib/time";
 import { Badge, Card, EmptyState, LinkButton, Notice, PageHeader, Progress, Row, SectionTitle, Thumb, buttonClass } from "@/components/ui";
 import { fullness, holdingSpots, locationDetail } from "@/server/locations";
 import { BinTools } from "./bin-tools";
@@ -27,9 +28,14 @@ export default async function LocationPage({ params }: { params: Promise<Params>
       </div>
     );
   }
-  const { loc, items, missingHere, children, movements, lastAudit } = d;
+  const { loc, items, missingHere, children, movements, lastAudit, rollup } = d;
   const photos = await fileUrls(items.map((i) => i.photo_path));
-  const f = fullness(items.length, loc.capacity);
+  // A shelf or unit with spots inside it shows the space of everything inside, counted once at the most specific
+  // level that has a limit (bins before the shelf). A plain bin shows its own.
+  const nested = children.length > 0;
+  const cap = nested ? (rollup.capacity > 0 ? rollup.capacity : null) : loc.capacity;
+  const used = nested ? (cap !== null ? rollup.occupied : rollup.count) : items.length;
+  const f = fullness(used, cap);
   const canEdit = can(ctx, "inventory"), canMove = ctx.profile.role !== "accountant";
   const group = ["unit", "rack", "room", "zone"].includes(loc.kind);
   const childTotal = children.reduce((s, c) => s + c.count, 0);
@@ -41,12 +47,13 @@ export default async function LocationPage({ params }: { params: Promise<Params>
       {loc.archived && <div className="mb-4"><Notice tone="amber" title="This one is archived">It no longer shows on the map. Adding it again from &ldquo;Add storage&rdquo; brings it back.</Notice></div>}
 
       <Card className="space-y-3">
-        {loc.capacity !== null
-          ? <Progress value={items.length} max={loc.capacity} label="Items here" tone={f.level === "over" || f.level === "full" ? "blush" : f.level === "nearly" ? "amber" : "sage"} />
-          : <div className="flex items-baseline justify-between"><span>Items here</span><span className="font-display text-2xl tabular-nums">{items.length}</span></div>}
+        {cap !== null
+          ? <Progress value={used} max={cap} label={nested ? "Space used inside" : "Items here"} tone={f.level === "over" || f.level === "full" ? "blush" : f.level === "nearly" ? "amber" : "sage"} />
+          : <div className="flex items-baseline justify-between"><span>{nested ? "Items here and inside" : "Items here"}</span><span className="font-display text-2xl tabular-nums">{used}</span></div>}
+        {nested && <p className="text-sm text-charcoal-soft">{rollup.count.toLocaleString()} {rollup.count === 1 ? "item" : "items"} in total{items.length ? `, ${items.length.toLocaleString()} sitting right here and not in a spot inside` : ""}.{loc.capacity !== null && cap !== loc.capacity ? " The limits on the spots inside are used, so nothing is counted twice." : ""}</p>}
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone={f.level === "over" ? "rose" : f.level === "full" ? "blush" : f.level === "nearly" ? "amber" : f.level === "open" || f.level === "empty" ? "neutral" : "sage"}>{f.label}</Badge>
-          {lastAudit?.finished_at && <span className="text-sm text-charcoal-soft">Last counted {lastAudit.finished_at.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>}
+          {lastAudit?.finished_at && <span className="text-sm text-charcoal-soft">Last counted {fmtDate(lastAudit.finished_at)}</span>}
         </div>
         <div className="grid grid-cols-2 gap-2">
           <a href={`/api/labels/locations?${group ? "under" : "codes"}=${encodeURIComponent(loc.code)}`} target="_blank" rel="noopener" className={buttonClass("secondary", "md")}><Printer className="h-5 w-5" aria-hidden /> {group ? "Print all labels" : "Print label"}</a>
@@ -106,7 +113,7 @@ export default async function LocationPage({ params }: { params: Promise<Params>
               <li key={n} className="flex items-baseline justify-between gap-3 rounded-xl bg-paper px-3 py-2">
                 <span className="min-w-0"><span className="font-medium tabular-nums">{m.item_code}</span>{" "}
                   <span className="text-charcoal-soft">{m.to_code === loc.code ? `came in${m.from_code ? ` from ${m.from_code}` : ""}` : `went to ${m.to_code ?? "no shelf"}`} · {REASON[m.reason] ?? m.reason.replace(/_/g, " ")}{m.moved_by_name ? ` by ${m.moved_by_name}` : ""}</span></span>
-                <time className="shrink-0 text-xs text-taupe-deep" dateTime={m.moved_at.toISOString()}>{m.moved_at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}</time>
+                <time className="shrink-0 text-xs text-taupe-deep" dateTime={m.moved_at.toISOString()}>{fmtDay(m.moved_at)}</time>
               </li>
             ))}
           </ul>

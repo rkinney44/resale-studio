@@ -1,5 +1,7 @@
 -- Resale Studio: private file storage (photos, receipts, labels).
--- Run once per Supabase project in the SQL Editor, after the migrations. Safe to run again.
+-- Applied automatically by scripts/migrate.mjs after the migrations, whenever the database has a "storage" schema
+-- (every Supabase project does; a plain local Postgres does not, and is skipped). Safe to run again, so it can also be
+-- pasted into the SQL Editor by hand.
 --
 -- The bucket is PRIVATE and has NO access policies on purpose. With no policies on storage.objects, nobody using the
 -- public (anon) key or a signed-in browser session can list, read or write files directly. The app reaches storage only

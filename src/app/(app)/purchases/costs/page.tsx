@@ -3,23 +3,25 @@ import { can, requireFin } from "@/lib/auth";
 import { fileUrls } from "@/lib/storage";
 import { cn } from "@/lib/cn";
 import { Badge, Card, CardTitle, EmptyState, Field, Input, LinkButton, Notice, PageHeader, Row, SectionTitle, Select, Thumb } from "@/components/ui";
-import { costProgress, costQueue, listUnmatchedDocuments, purchaseOptions, type CostGroupBy } from "@/server/purchases";
+import { costProgress, costQueuePage, listUnmatchedDocumentsPage, purchaseCount, purchaseOptions, type CostGroupBy } from "@/server/purchases";
 import { bringBackSkippedAction, costGroupAction } from "../actions";
 import { ActionForm, Submit } from "../../money/_ui/action-form";
 import { fmtMoment } from "../../money/_ui/format";
+import { Pager } from "../../money/_ui/bits";
 
 export const metadata = { title: "Costs to sort out" };
 
 const TABS: { key: CostGroupBy; label: string }[] = [{ key: "purchase", label: "By purchase" }, { key: "product", label: "By product" }, { key: "name", label: "By name" }];
-const SHOW = 40;
+const SHOW = 25;
 
-export default async function CostsPage({ searchParams }: { searchParams: Promise<{ by?: string }> }) {
+export default async function CostsPage({ searchParams }: { searchParams: Promise<{ by?: string; page?: string; docs?: string }> }) {
   const ctx = await requireFin();
   const sp = await searchParams;
   const by = (TABS.find((t) => t.key === sp.by)?.key ?? "purchase") as CostGroupBy;
-  const { progress, groups, docs, lots } = await ctx.db(async (tx) => ({ progress: await costProgress(tx), groups: await costQueue(tx, by), docs: await listUnmatchedDocuments(tx), lots: await purchaseOptions(tx) }));
+  const { progress, queue, docList, lots, lotCount } = await ctx.db(async (tx) => ({ progress: await costProgress(tx), queue: await costQueuePage(tx, by, { page: sp.page, pageSize: SHOW }), docList: await listUnmatchedDocumentsPage(tx, { page: sp.docs, pageSize: 20 }), lots: await purchaseOptions(tx), lotCount: await purchaseCount(tx) }));
+  const groups = queue.rows, docs = docList.rows;
   const write = can(ctx, "finance");
-  const shown = groups.slice(0, SHOW);
+  const shown = groups;
   const photos = await fileUrls(shown.map((g) => g.photo_path));
   const pct = (n: number) => (progress.total ? (n / progress.total) * 100 : 0);
   const waiting = progress.unknown - progress.setAside;
@@ -53,6 +55,7 @@ export default async function CostsPage({ searchParams }: { searchParams: Promis
           className={cn("flex h-11 items-center rounded-full border px-4 text-sm", by === t.key ? "border-charcoal bg-charcoal text-ivory" : "border-taupe-soft bg-paper hover:border-taupe")}>{t.label}</Link>)}
       </nav>
 
+      {queue.total > 0 && <p className="mb-2 text-sm text-charcoal-soft">{queue.items.toLocaleString("en-US")} {queue.items === 1 ? "item" : "items"} in {queue.total.toLocaleString("en-US")} {queue.total === 1 ? "group" : "groups"}. Groups with something already sold come first.</p>}
       {groups.length === 0 ? (
         <EmptyState title={progress.setAside ? "Nothing else waiting" : "All caught up"} body={progress.setAside ? "Everything left is set aside as still unknown." : "No items are waiting for a cost."} />
       ) : (
@@ -84,7 +87,7 @@ export default async function CostsPage({ searchParams }: { searchParams: Promis
                     <details>
                       <summary className="flex min-h-11 cursor-pointer items-center font-medium">They came from a purchase I recorded</summary>
                       <ActionForm action={costGroupAction.bind(null, by, g.key)} className="space-y-2 pb-2">
-                        <Field label="Which purchase?" hint="That purchase's cost is spread across all of its items."><Select name="lot_id" defaultValue="" required><option value="" disabled>Choose a purchase…</option>
+                        <Field label="Which purchase?" hint={`That purchase's cost is spread across all of its items.${lotCount > lots.length ? ` Your newest ${lots.length} purchases are listed. For an older one, open that purchase and add the items there.` : ""}`}><Select name="lot_id" defaultValue="" required><option value="" disabled>Choose a purchase…</option>
                           {lots.filter((l) => l.id !== g.lotId).map((l) => <option key={l.id} value={l.id}>{l.label}{l.cost_basis === "unknown" ? " (cost unknown)" : ""}</option>)}</Select></Field>
                         <Submit name="intent" value="assign" variant="secondary" className="w-full">Link to that purchase</Submit>
                       </ActionForm>
@@ -99,7 +102,7 @@ export default async function CostsPage({ searchParams }: { searchParams: Promis
           ))}
         </ul>
       )}
-      {groups.length > SHOW && <p className="mt-3 text-center text-sm text-charcoal-soft">Showing the first {SHOW} of {groups.length} groups. More appear as you work through these.</p>}
+      <Pager base="/purchases/costs" page={queue.page} pages={queue.pages} total={queue.total} pageSize={queue.pageSize} noun="group" params={{ by, docs: sp.docs }} />
 
       {progress.setAside > 0 && (
         <Card className="mt-4">
@@ -113,6 +116,7 @@ export default async function CostsPage({ searchParams }: { searchParams: Promis
         <ul className="space-y-2">{docs.map((d) => (
           <li key={d.id}><Row href={`/purchases/receipts/${d.id}`}><div className="min-w-0 flex-1"><div className="truncate font-medium">{d.filename ?? "Receipt"}</div><div className="text-sm text-charcoal-soft">Added {fmtMoment(d.created_at)}</div></div><span className="text-sm text-charcoal-soft">Check it →</span></Row></li>))}</ul>
       )}
+      <Pager base="/purchases/costs" page={docList.page} pages={docList.pages} total={docList.total} pageSize={docList.pageSize} noun="receipt" name="docs" params={{ by, page: sp.page }} />
       {!write && <div className="mt-4"><Notice tone="blush">You can look at these, but only the owner can change costs.</Notice></div>}
     </div>
   );

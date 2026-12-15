@@ -54,7 +54,8 @@ describe("templates", () => {
       const parsed = imp.parseCsv(readFileSync(path.resolve(__dirname, `../public/templates/${kind}-template.csv`), "utf8"));
       expect(parsed.problems, kind).toEqual([]);
       const mapping = imp.autoMap(kind, parsed.headers);
-      expect(Object.keys(mapping).sort(), kind).toEqual(imp.FIELDS[kind].map((f) => f.key).sort());
+      // "kind of row" is an optional extra for files that mix sales with other things; the simple template leaves it out
+      expect(Object.keys(mapping).sort(), kind).toEqual(imp.FIELDS[kind].map((f) => f.key).filter((k) => k !== "row_type").sort());
       expect(new Set(Object.values(mapping)).size, kind).toBe(parsed.headers.length);
       expect(parsed.rows.length, kind).toBeGreaterThanOrEqual(2);
     }
@@ -278,7 +279,9 @@ describe("sales import", () => {
   it("rolls back: sales canceled, items back in stock, empty orders removed, and a refunded sale blocks it", async () => {
     const sale = (await t.asUser(owner, (tx) => tx`select s.id from sales s join items i on i.id = s.item_id where i.item_code = ${codes[1]}`))[0].id;
     const blocked = await t.asUser(owner, async (tx) => { await core.recordRefund(tx, { saleId: sale, amountCents: 100 }); return imp.rollbackImport(tx, batchId); });
-    expect(blocked).toEqual({ done: false, blockers: [{ what: codes[1], why: "its sale has a refund recorded" }] });
+    // wave 2: blockers now name the spreadsheet row and say what to do instead
+    expect(blocked).toMatchObject({ done: false, blockers: [{ what: `Row 3: ${codes[1]}` }] });
+    expect((blocked as { blockers: { why: string }[] }).blockers[0].why).toMatch(/refund recorded/);
     await t.asService((tx) => tx`delete from refunds where sale_id = ${sale}`);
     await t.asService((tx) => tx`update sales set status = 'completed' where id = ${sale}`);
     const done = await t.asUser(owner, (tx) => imp.rollbackImport(tx, batchId));
@@ -293,4 +296,350 @@ describe("sales import", () => {
     expect(again).toMatchObject({ imported: 2, duplicates: 0 });
     expect((await t.asUser(owner, (tx) => tx`select i.status as item, o.status as ord from sales s join items i on i.id = s.item_id join orders o on o.id = s.order_id where s.status = 'completed'`)).every((x) => x.item === "shipped" && x.ord === "shipped")).toBe(true);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 2: accurate rollback, review queue, look-alike rows, large files, the item-number race
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Everything a sales import may touch, as plain comparable rows. "updated_at" is left out: touching a row changes it by design. */
+async function snapshot(itemIds: string[]) {
+  return t.asService(async (tx) => {
+    const strip = (rows: Record<string, unknown>[]) => rows.map((r) => { const { updated_at: _u, ...rest } = r; void _u; return rest; });
+    const listingIds = (await tx`select distinct l.id from listings l where l.item_id = any(${itemIds}::uuid[]) or l.id in (select listing_id from listing_items where item_id = any(${itemIds}::uuid[]))`).map((l) => l.id);
+    return {
+      items: strip(await tx`select * from items where id = any(${itemIds}::uuid[]) order by item_seq`),
+      listings: strip(await tx`select * from listings where id = any(${listingIds}::uuid[]) order by id`),
+      listing_items: await tx`select * from listing_items where listing_id = any(${listingIds}::uuid[]) order by listing_id, item_id`,
+      orders: strip(await tx`select * from orders order by id`),
+      tasks: await tx`select * from tasks order by id`,
+      notifications: await tx`select * from notifications order by id`,
+      live_sales: await tx`select * from sales where status <> 'canceled' order by id`,
+      open_exceptions: (await tx`select count(*)::int as n from finance_exceptions where status = 'open'`)[0].n,
+    };
+  });
+}
+/** Table by table, the rows that differ between two snapshots (empty when they are equivalent). */
+function snapshotDiff(a: Awaited<ReturnType<typeof snapshot>>, b: Awaited<ReturnType<typeof snapshot>>): string[] {
+  const out: string[] = [];
+  for (const k of Object.keys(a) as (keyof typeof a)[]) {
+    const x = JSON.stringify(a[k]), y = JSON.stringify(b[k]);
+    if (x === y) continue;
+    const ax = a[k] as unknown as Record<string, unknown>[], bx = b[k] as unknown as Record<string, unknown>[];
+    if (!Array.isArray(ax)) { out.push(`${k}: ${x} -> ${y}`); continue; }
+    if (ax.length !== bx.length) out.push(`${k}: ${ax.length} rows before, ${bx.length} after`);
+    ax.forEach((row, i) => { for (const f of Object.keys(row)) if (JSON.stringify(row[f]) !== JSON.stringify(bx[i]?.[f])) out.push(`${k}[${i}].${f}: ${JSON.stringify(row[f])} -> ${JSON.stringify(bx[i]?.[f])}`); });
+  }
+  return out;
+}
+
+describe("sales import rollback puts listings, orders and to-dos back exactly", () => {
+  let ch: Record<string, string>, items: { id: string; item_code: string }[], multi: string, file: string;
+  it("with single listings, a multi-item listing, take-down and lower-the-quantity to-dos: after rollback nothing differs", async () => {
+    ch = Object.fromEntries((await t.asUser(owner, (tx) => tx`select key, id from channels`)).map((c) => [c.key, c.id]));
+    items = await t.asUser(owner, async (tx) => {
+      const p = (await tx`insert into products(name, brand) values ('Rollback dress', 'Lulus') returning id`)[0].id;
+      const made = await core.createItems(tx, { count: 6, productId: p, userId: owner });
+      // item 0: active on eBay AND active on Poshmark, sells on eBay -> Poshmark needs a take-down to-do
+      await tx`insert into listings(item_id, channel_id, status, title, price_cents) values (${made[0].id}, ${ch.ebay}, 'active', 'on ebay', 4000), (${made[0].id}, ${ch.poshmark}, 'active', 'on posh', 4200)`;
+      await tx`update items set status = 'listed', listed_at = now() where id = ${made[0].id}`;
+      // item 1: a ready draft for eBay and a channel-neutral draft, sells on Whatnot -> both drafts get ended
+      await tx`insert into listings(item_id, channel_id, status, title) values (${made[1].id}, ${ch.ebay}, 'ready', 'ready for ebay'), (${made[1].id}, null, 'draft', 'neutral draft')`;
+      // items 2,3,4: one quantity listing on Poshmark covering three identical units; two sell on eBay -> lower quantity twice
+      const ml = (await tx`insert into listings(product_id, channel_id, status, title, quantity, price_cents) values (${p}, ${ch.poshmark}, 'active', 'three of them', 3, 3000) returning id`)[0].id as string;
+      for (const it of made.slice(2, 5)) await tx`insert into listing_items(listing_id, item_id) values (${ml}, ${it.id})`;
+      await tx`update items set status = 'listed', listed_at = now() where id = any(${made.slice(2, 5).map((i) => i.id)}::uuid[])`;
+      // item 5: on a shelf being processed (a status the import must hand back)
+      await tx`update items set status = 'processing' where id = ${made[5].id}`;
+      // an order that already exists and that the import adds a sale to
+      await tx`insert into orders(channel_id, external_order_id, buyer, status) values (${ch.ebay}, 'EB-EXISTING', 'pat', 'awaiting_fulfillment')`;
+      multi = ml;
+      return made;
+    });
+    const before = await snapshot(items.map((i) => i.id));
+    file = csv([["Item Number", "Sold Date", "Price", "Where Sold", "Order Number", "Buyer"],
+      [items[0].item_code, "2026-04-01", "40", "ebay", "EB-EXISTING", "pat"],
+      [items[1].item_code, "2026-04-01", "22", "whatnot", "WN-R1", "lee"],
+      [items[2].item_code, "2026-04-02", "30", "ebay", "EB-R2", "kim"],
+      [items[3].item_code, "2026-04-02", "30", "ebay", "EB-R2", "kim"],   // same order as the row above
+      [items[5].item_code, "2026-04-03", "18", "ebay", "EB-R3", "jo"]]);
+    const parsed = imp.parseCsv(file);
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping: imp.autoMap("sales", parsed.headers), userId: owner }));
+    expect(r).toMatchObject({ imported: 5, failed: 0 });
+    // the import really did change the surroundings (otherwise this test would prove nothing)
+    const mid = await t.asService(async (tx) => ({
+      posh: (await tx`select status from listings where item_id = ${items[0].id} and channel_id = ${ch.poshmark}`)[0].status,
+      ebay: (await tx`select status from listings where item_id = ${items[0].id} and channel_id = ${ch.ebay}`)[0].status,
+      drafts: (await tx`select status from listings where item_id = ${items[1].id} order by title`).map((l) => l.status),
+      kinds: (await tx`select kind, count(*)::int as n from tasks where status = 'open' and item_id = any(${items.map((i) => i.id)}::uuid[]) group by kind order by kind`).map((k) => `${k.kind}:${k.n}`),
+      existing: (await tx`select status from orders where external_order_id = 'EB-EXISTING'`)[0].status,
+    }));
+    expect(mid).toEqual({ posh: "delist_needed", ebay: "sold", drafts: ["ended", "ended"], kinds: ["delist:1", "update_quantity:2"], existing: "awaiting_fulfillment" });
+    expect(snapshotDiff(before, await snapshot(items.map((i) => i.id))).length).toBeGreaterThan(5);
+
+    const done = await t.asUser(owner, (tx) => imp.rollbackImport(tx, r.batchId));
+    expect(done.done).toBe(true);
+    const after = await snapshot(items.map((i) => i.id));
+    expect(snapshotDiff(before, after)).toEqual([]);
+    expect((done as { summary: string }).summary).toMatch(/5 sales canceled/);
+    // and the quantity listing is still active with its three units
+    expect((await t.asService((tx) => tx`select status, quantity from listings where id = ${multi}`))[0]).toEqual({ status: "active", quantity: 3 });
+  });
+
+  it("when the last unit of a multi-item listing sold, rollback takes the listing off 'take down' again", async () => {
+    const before = await snapshot(items.map((i) => i.id));
+    const text = csv([["Item Number", "Sold Date", "Price", "Where Sold", "Order Number"],
+      [items[2].item_code, "2026-04-05", "30", "ebay", "L-1"], [items[3].item_code, "2026-04-05", "30", "ebay", "L-2"], [items[4].item_code, "2026-04-05", "30", "ebay", "L-3"]]);
+    const parsed = imp.parseCsv(text);
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping: imp.autoMap("sales", parsed.headers), userId: owner }));
+    expect(r.imported).toBe(3);
+    expect((await t.asService((tx) => tx`select status from listings where id = ${multi}`))[0].status).toBe("delist_needed");
+    expect((await t.asUser(owner, (tx) => imp.rollbackImport(tx, r.batchId))).done).toBe(true);
+    expect(snapshotDiff(before, await snapshot(items.map((i) => i.id)))).toEqual([]);
+  });
+
+  it("blocks with a reason per row when a sale has shipped, has a refund, or the item sold again; nothing changes", async () => {
+    const text = csv([["Item Number", "Sold Date", "Price", "Where Sold", "Order Number"],
+      [items[1].item_code, "2026-04-08", "20", "ebay", "B-1"], [items[2].item_code, "2026-04-08", "21", "ebay", "B-2"], [items[5].item_code, "2026-04-08", "22", "ebay", "B-3"]]);
+    const parsed = imp.parseCsv(text);
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping: imp.autoMap("sales", parsed.headers), userId: owner }));
+    const sale = async (code: string) => (await t.asService((tx) => tx`select s.id, s.order_id from sales s join items i on i.id = s.item_id where i.item_code = ${code} and s.status <> 'canceled'`))[0];
+    const s1 = await sale(items[1].item_code), s2 = await sale(items[2].item_code), s3 = await sale(items[5].item_code);
+    await t.asUser(owner, async (tx) => {
+      await tx`update orders set status = 'shipped', shipped_at = now() where id = ${s1.order_id}`;           // row 2 shipped
+      await tx`update items set status = 'shipped' where id = ${items[1].id}`;
+      await core.recordRefund(tx, { saleId: s2.id, amountCents: 500 });                                       // row 3 part refunded
+    });
+    // row 4: refunded in full, put back on the shelf, and then sold again to someone else
+    await t.asUser(owner, async (tx) => {
+      await core.recordRefund(tx, { saleId: s3.id, amountCents: 2200, itemReturned: true, restock: true });
+      await core.recordSale(tx, { itemId: items[5].id, channelId: ch.direct, grossCents: 1900, noOrder: true });
+    });
+    const state = await snapshot(items.map((i) => i.id));
+    const res = await t.asUser(owner, (tx) => imp.rollbackImport(tx, r.batchId));
+    expect(res.done).toBe(false);
+    const b = (res as { blockers: { what: string; why: string }[] }).blockers;
+    expect(b.map((x) => x.what)).toEqual([`Row 2: ${items[1].item_code}`, `Row 3: ${items[2].item_code}`, `Row 4: ${items[5].item_code}`]);
+    expect(b[0].why).toMatch(/order \(B-1\) has shipped since the import/); expect(b[1].why).toMatch(/refund recorded/); expect(b[2].why).toMatch(/sold again/);
+    expect(snapshotDiff(state, await snapshot(items.map((i) => i.id)))).toEqual([]);                          // all or nothing
+    expect((await t.asUser(owner, (tx) => tx`select status from import_batches where id = ${r.batchId}`))[0].status).toBe("committed");
+  });
+
+  it("a take-down she already did on the marketplace stays down, and the summary says so", async () => {
+    const one = await t.asUser(owner, async (tx) => {
+      const made = await core.createItems(tx, { count: 1, quickName: "kept down" });
+      await tx`insert into listings(item_id, channel_id, status, title) values (${made[0].id}, ${ch.poshmark}, 'active', 'posh')`;
+      return made[0];
+    });
+    const parsed = imp.parseCsv(csv([["Item Number", "Sold Date", "Price", "Where Sold", "Order Number"], [one.item_code, "2026-04-09", "15", "ebay", "K-1"]]));
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping: imp.autoMap("sales", parsed.headers), userId: owner }));
+    await t.asUser(owner, async (tx) => {                                                                        // she removed it on Poshmark and ticked the to-do
+      await tx`update tasks set status = 'done', done_at = now() where item_id = ${one.id} and kind = 'delist'`;
+      await tx`update listings set status = 'ended' where item_id = ${one.id}`;
+    });
+    const res = await t.asUser(owner, (tx) => imp.rollbackImport(tx, r.batchId));
+    expect(res.done).toBe(true); expect((res as { summary: string }).summary).toMatch(/already taken down on the marketplace and stays down/);
+    expect((await t.asService((tx) => tx`select l.status as listing, i.status as item from listings l join items i on i.id = l.item_id where i.id = ${one.id}`))[0]).toEqual({ listing: "ended", item: "in_stock" });
+  });
+});
+
+describe("inventory import rollback and blank labels", () => {
+  it("returns an untouched blank label to the label pool, and retires one that was printed or counted since", async () => {
+    const labels = await t.asUser(owner, (tx) => core.reserveLabels(tx, 3, owner));
+    const before = await t.asService((tx) => tx`select i.id, i.status, i.product_id, i.location_id, i.received_at, c.cost_cents, c.cost_status from items i join item_costs c on c.item_id = i.id where i.id = any(${labels.map((l) => l.id)}::uuid[]) order by i.item_seq`);
+    const parsed = imp.parseCsv(csv([["Item Number", "Name", "Shelf", "Cost"], [labels[0].item_code, "Pool skirt", "A-01-01", "5"], [labels[1].item_code, "Printed skirt", "A-01-01", "5"], [labels[2].item_code, "Counted skirt", "A-01-02", "5"]]));
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "inventory", { parsed, mapping: imp.autoMap("inventory", parsed.headers), opts: { allowCost: true }, userId: owner }));
+    expect(r.imported).toBe(3);
+    await t.asService(async (tx) => {
+      await tx`update items set label_printed_at = now() + interval '1 minute' where id = ${labels[1].id}`;   // printed again after the import
+      await tx`update items set last_audited_at = now() + interval '1 minute' where id = ${labels[2].id}`;    // counted in a shelf check after the import
+    });
+    const done = await t.asUser(owner, (tx) => imp.rollbackImport(tx, r.batchId));
+    expect(done.done).toBe(true);
+    expect((done as { summary: string }).summary).toMatch(/2 items marked removed.*1 blank label is back in the label pool/);
+    const after = await t.asService((tx) => tx`select i.id, i.status, i.product_id, i.location_id, i.received_at, c.cost_cents, c.cost_status from items i join item_costs c on c.item_id = i.id where i.id = any(${labels.map((l) => l.id)}::uuid[]) order by i.item_seq`);
+    expect(after[0]).toEqual(before[0]);                                                                       // exactly as it was: a blank label again
+    expect(after[1].status).toBe("removed"); expect(after[2].status).toBe("removed");
+    // and the returned label can be attached again, by a new import or a scan
+    const again = imp.parseCsv(csv([["Item Number", "Name"], [labels[0].item_code, "Second try"]]));
+    expect((await t.asUser(owner, (tx) => imp.commitImport(tx, "inventory", { parsed: again, mapping: imp.autoMap("inventory", again.headers), userId: owner }))).imported).toBe(1);
+  });
+});
+
+describe("rows a money import can't record go to Needs review, never dropped", () => {
+  it("sales: refunds, tips, unmatched items and unreadable rows are listed in the preview and queued on import, once", async () => {
+    const it0 = await t.asUser(owner, (tx) => core.createItems(tx, { count: 1, quickName: "review tee" }));
+    const text = csv([["Type", "Item Number", "Sold Date", "Price", "Where Sold", "Order Number"],
+      ["Sale", it0[0].item_code, "2026-05-01", "30", "ebay", "RV-1"],        // row 2: fine
+      ["Refund", it0[0].item_code, "2026-05-03", "30", "ebay", "RV-1"],      // row 3: a refund row
+      ["Tip", "", "2026-05-03", "2.00", "ebay", "RV-1"],                     // row 4: a tip
+      ["Sale", "ITM-888888", "2026-05-04", "12", "ebay", "RV-2"],            // row 5: no such item
+      ["Sale", it0[0].item_code, "2026-05-05", "-9.00", "ebay", "RV-3"],     // row 6: negative amount (and the item repeats)
+      ["", "ITM-888889", "not a date", "x", "ebay", ""]]);                   // row 7: unreadable
+    const parsed = imp.parseCsv(text); const mapping = imp.autoMap("sales", parsed.headers);
+    expect(mapping.row_type).toBe("Type");
+    const v = await t.asUser(owner, (tx) => imp.validateImport(tx, "sales", parsed, mapping, {}));
+    expect(v).toMatchObject({ total: 6, ready: 1, failed: 5, review: 5 });
+    expect(v.preview.filter((p) => p.status === "review").map((p) => p.row)).toEqual([3, 4, 5, 6, 7]);
+    expect(v.preview[1].message).toMatch(/"Refund", not a sale.*Needs review/);
+    const open = async () => t.asService((tx) => tx`select kind, source, amount_cents, external_ref, summary, raw from finance_exceptions where source = 'sales_import' and status = 'open' and raw ->> 'file' like 'mixed%' order by (raw ->> 'row')::int`);
+    expect((await open()).length).toBe(0);                                                                      // the preview queued nothing
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping, filename: "mixed.csv", sha256: imp.sha256(text), userId: owner }));
+    expect(r).toMatchObject({ imported: 1, failed: 5, review: 5 });
+    expect(r.errors.every((e) => e.needs_review && e.exception_id)).toBe(true);
+    const q = await open();
+    expect(q.map((x) => x.kind)).toEqual(["not_a_sale:refund", "not_a_sale:tip", "unmatched_item", "negative_amount", "unmatched_item"]);
+    expect(q[0]).toMatchObject({ amount_cents: 3000, external_ref: "RV-1" }); expect(q[1].amount_cents).toBe(200);
+    expect(q[0].summary).toMatch(/Sales import, row 3 of mixed.csv/); expect(q[0].raw.cells.Type).toBe("Refund");
+    expect(q[3].amount_cents).toBe(-900);                                                                       // the amount is kept as written, sign and all
+    // the same rows again (a re-export under another name) do not queue twice
+    const r2 = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping, filename: "mixed (1).csv", userId: owner }));
+    expect(r2).toMatchObject({ imported: 0, duplicates: 1, failed: 5 });
+    expect((await open()).length).toBe(5);
+    // rolling the first import back closes what it had queued (a person's own resolutions are left alone)
+    await t.asUser(owner, (tx) => imp.rollbackImport(tx, r.batchId));
+    expect((await open()).length).toBe(0);
+  });
+  it("purchases: a credit (negative amount) or unreadable row is queued too", async () => {
+    const parsed = imp.parseCsv(csv([["Supplier", "Date", "Merchandise", "Order Number"], ["Bella", "2026-05-01", "100", "P-1"], ["Bella", "2026-05-02", "-25.00", "P-CREDIT"], ["Bella", "sometime", "40", "P-3"]]));
+    const v = await t.asUser(owner, (tx) => imp.validateImport(tx, "purchases", parsed, imp.autoMap("purchases", parsed.headers), {}));
+    expect(v).toMatchObject({ ready: 1, failed: 2, review: 2 });
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "purchases", { parsed, mapping: imp.autoMap("purchases", parsed.headers), userId: owner }));
+    expect(r).toMatchObject({ imported: 1, failed: 2, review: 2 });
+    const q = await t.asService((tx) => tx`select kind, amount_cents, external_ref from finance_exceptions where source = 'purchases_import' and external_ref in ('P-3', 'P-CREDIT') order by external_ref`);
+    expect(q).toEqual([{ kind: "unreadable_row", amount_cents: 4000, external_ref: "P-3" }, { kind: "credit_or_refund", amount_cents: -2500, external_ref: "P-CREDIT" }]);
+  });
+  it("if the review list is not available, the row is kept with the import, flagged needs_review", async () => {
+    const parsed = imp.parseCsv(csv([["Supplier", "Date", "Merchandise", "Order Number"], ["Bella", "2026-05-09", "-1.00", "P-FALLBACK"]]));
+    // the accountant may read money imports' results but may not write to the review list: the insert is refused, the row must survive
+    const r = await t.asService(async (tx) => {
+      await tx`alter table finance_exceptions rename to finance_exceptions_hidden`;
+      try { return await imp.commitImport(tx, "purchases", { parsed, mapping: imp.autoMap("purchases", parsed.headers), userId: owner }); }
+      finally { await tx`alter table finance_exceptions_hidden rename to finance_exceptions`; }
+    });
+    expect(r.errors).toEqual([expect.objectContaining({ row: 2, needs_review: true, kind: "credit_or_refund", exception_id: null })]);
+    expect((await t.asService((tx) => tx`select errors from import_batches where id = ${r.batchId}`))[0].errors[0].needs_review).toBe(true);
+    expect(imp.errorsCsv(r.errors)).toMatch(/Needs review \(kept with this import\)/);
+  });
+});
+
+describe("rows that look like ones already recorded", () => {
+  it("purchases without an order number: a re-export with different notes is flagged, and needs a choice per row or for all", async () => {
+    const first = imp.parseCsv(csv([["Supplier", "Date", "Merchandise", "Notes"], ["Thrift Barn", "2026-06-01", "55.00", "bag sale"], ["Thrift Barn", "2026-06-02", "20.00", ""]]));
+    const m = imp.autoMap("purchases", first.headers);
+    expect((await t.asUser(owner, (tx) => imp.commitImport(tx, "purchases", { parsed: first, mapping: m, userId: owner }))).imported).toBe(2);
+    const n = async () => (await t.asService((tx) => tx`select count(*)::int as n from purchase_lots l join suppliers s on s.id = l.supplier_id where s.name = 'Thrift Barn'`))[0].n;
+    // the same two purchases exported again: other file name, a notes column that changed, plus one new purchase
+    const second = imp.parseCsv(csv([["Supplier", "Date", "Merchandise", "Notes"], ["thrift barn", "6/1/2026", "$55", "bag sale (June)"], ["Thrift Barn", "2026-06-02", "20", "second trip"], ["Thrift Barn", "2026-06-03", "31", "new"]]));
+    const v = await t.asUser(owner, (tx) => imp.validateImport(tx, "purchases", second, m, {}));
+    expect(v).toMatchObject({ total: 3, ready: 1, duplicates: 0 });
+    expect(v.probable.map((p) => [p.row, p.choice])).toEqual([[2, null], [3, null]]);
+    expect(v.probable[0].match).toMatch(/LOT-\d+: same supplier, date and merchandise amount/);
+    expect(v.preview.filter((p) => p.status === "probable").length).toBe(2);
+    await expect(t.asUser(owner, (tx) => imp.commitImport(tx, "purchases", { parsed: second, mapping: m, userId: owner }))).rejects.toThrow(/2 rows look like records you already have/);
+    expect(await n()).toBe(2);                                                                                  // refused before anything was written
+    // a choice per row: skip one, import the other anyway
+    const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "purchases", { parsed: second, mapping: m, opts: { probable: { rows: { "2": "skip", "3": "import" } } }, userId: owner }));
+    expect(r).toMatchObject({ imported: 2, duplicates: 1, failed: 0 });
+    expect(await n()).toBe(4);
+    // the skipped row is remembered: the same file again asks nothing and adds nothing
+    const v2 = await t.asUser(owner, (tx) => imp.validateImport(tx, "purchases", second, m, {}));
+    expect(v2).toMatchObject({ ready: 0, duplicates: 3 }); expect(v2.probable).toEqual([]);
+    // one choice for all
+    const third = imp.parseCsv(csv([["Supplier", "Date", "Merchandise", "Notes"], ["Thrift Barn", "2026-06-01", "55", "third export"], ["Thrift Barn", "2026-06-03", "31", "third export"]]));
+    expect((await t.asUser(owner, (tx) => imp.commitImport(tx, "purchases", { parsed: third, mapping: m, opts: { probable: { all: "skip" } }, userId: owner })))).toMatchObject({ imported: 0, duplicates: 2 });
+    expect(await n()).toBe(4);
+  });
+  it("sales without an order number: the same place, date, item and amount as a recorded sale is flagged, not silently treated either way", async () => {
+    const one = await t.asUser(owner, (tx) => core.createItems(tx, { count: 1, quickName: "twin tee" }));
+    const direct = (await t.asUser(owner, (tx) => tx`select id from channels where key = 'direct'`))[0].id;
+    // sold in person on June 10 (recorded by hand), refunded and put back on the shelf: the item is in stock again
+    await t.asUser(owner, async (tx) => {
+      const s = await core.recordSale(tx, { itemId: one[0].id, channelId: direct, grossCents: 2500, soldAt: new Date("2026-06-10T12:00:00Z"), noOrder: true });
+      await core.recordRefund(tx, { saleId: s.saleId, amountCents: 2500, itemReturned: true, restock: true });
+    });
+    const parsed = imp.parseCsv(csv([["Item Number", "Sold Date", "Price"], [one[0].item_code, "6/10/2026", "25.00"]]));
+    const m = imp.autoMap("sales", parsed.headers);
+    const v = await t.asUser(owner, (tx) => imp.validateImport(tx, "sales", parsed, m, { defaultChannelId: direct }));
+    expect(v).toMatchObject({ ready: 0, failed: 0 }); expect(v.probable.length).toBe(1); expect(v.probable[0].match).toMatch(/already has a sale on 2026-06-10 for the same amount.*refunded/);
+    await expect(t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping: m, opts: { defaultChannelId: direct }, userId: owner }))).rejects.toThrow(/One row looks like a record you already have/);
+    const skipped = await t.asUser(owner, (tx) => imp.commitImport(tx, "sales", { parsed, mapping: m, opts: { defaultChannelId: direct, probable: { all: "skip" } }, userId: owner }));
+    expect(skipped).toMatchObject({ imported: 0, duplicates: 1 });
+    expect((await t.asService((tx) => tx`select status from items where id = ${one[0].id}`))[0].status).toBe("in_stock");
+  });
+});
+
+describe("large files", () => {
+  // About three and a half minutes. Always runs in CI; locally only with RUN_SLOW=1 (npm run test:slow).
+  it.runIf(!!process.env.CI || process.env.RUN_SLOW === "1")("imports 25,000 rows in steps, each step its own transaction, and can be picked up where it stopped", async () => {
+    const rows: (string | number)[][] = [["Product Name", "Brand", "Size", "Shelf", "Notes", "Row ID"]];
+    for (let i = 0; i < 25000; i++) rows.push([`Bulk style ${i % 200}`, `Brand ${i % 20}`, ["XS", "S", "M", "L", "XL"][i % 5], i % 2 ? "A-01-01" : "A-01-02", `bulk ${i}`, `BULK-${i}`]);
+    const text = csv(rows);
+    expect(Buffer.byteLength(text)).toBeGreaterThan(1_000_000);
+    const heap0 = process.memoryUsage().heapUsed, rss0 = process.memoryUsage().rss;
+    const t0 = Date.now();
+    const parsed = imp.parseCsv(text); const mapping = imp.autoMap("inventory", parsed.headers);
+    const tParse = Date.now() - t0;
+    const v = await t.asUser(owner, (tx) => imp.validateImport(tx, "inventory", parsed, mapping, {}));
+    expect(v).toMatchObject({ total: 25000, ready: 25000, failed: 0 });
+    const tCheck = Date.now() - t0 - tParse;
+    const begun = await t.asUser(owner, (tx) => imp.beginImport(tx, "inventory", { parsed, mapping, filename: "bulk.csv", sha256: imp.sha256(text), userId: owner }));
+    let steps = 0, last: Awaited<ReturnType<typeof imp.importChunk>> | null = null, slowest = 0, peak = 0;
+    const count = async () => (await t.asService((tx) => tx`select count(*)::int as n from items i join import_batch_entities e on e.entity_id = i.id where e.batch_id = ${begun.batchId} and e.entity = 'item'`))[0].n;
+    while (!last?.done) {
+      const s0 = Date.now();
+      last = await t.asUser(owner, (tx) => imp.importChunk(tx, "inventory", { batchId: begun.batchId, parsed, sha256: imp.sha256(text), userId: owner, maxRows: imp.CHUNK_ROWS }));
+      slowest = Math.max(slowest, Date.now() - s0); peak = Math.max(peak, process.memoryUsage().heapUsed); steps++;
+      if (steps === 3) {
+        // partway: what has been saved so far is committed and counted, and the history shows it as in progress
+        expect(await count()).toBe(3 * imp.CHUNK_ROWS);
+        const h = (await t.asUser(owner, (tx) => imp.importHistory(tx, 5))).find((b) => b.id === begun.batchId)!;
+        expect(h).toMatchObject({ in_progress: true, rows_done: 3 * imp.CHUNK_ROWS, rows_total: 25000 });
+        // a step that fails (here: the wrong file) changes nothing and the import carries on afterwards
+        await expect(t.asUser(owner, (tx) => imp.importChunk(tx, "inventory", { batchId: begun.batchId, parsed, sha256: "not-the-same-file", userId: owner }))).rejects.toThrow(/same file/);
+      }
+    }
+    const total = Date.now() - t0;
+    expect(steps).toBe(10);
+    expect(last).toMatchObject({ done: true, imported: 25000, duplicates: 0, failed: 0 });
+    expect(await count()).toBe(25000);
+    expect((await t.asService((tx) => tx`select count(distinct i.item_seq)::int as n from items i join import_batch_entities e on e.entity_id = i.id where e.batch_id = ${begun.batchId}`))[0].n).toBe(25000);
+    expect((await t.asUser(owner, (tx) => imp.getBatch(tx, begun.batchId)))).toMatchObject({ in_progress: false, rows_imported: 25000 });
+    // asking again after it finished is harmless
+    expect(await t.asUser(owner, (tx) => imp.importChunk(tx, "inventory", { batchId: begun.batchId, parsed, userId: owner }))).toMatchObject({ done: true, imported: 25000 });
+    const line = `[25,000 row import] file ${(Buffer.byteLength(text) / 1e6).toFixed(2)} MB; parse ${tParse} ms; check ${tCheck} ms; import ${steps} steps of ${imp.CHUNK_ROWS} rows, slowest step ${slowest} ms; total ${(total / 1000).toFixed(1)} s; ` +
+      `heap ${(heap0 / 1e6).toFixed(0)} MB -> peak ${(peak / 1e6).toFixed(0)} MB; rss ${(rss0 / 1e6).toFixed(0)} MB -> ${(process.memoryUsage().rss / 1e6).toFixed(0)} MB`;
+    console.log(line);
+    (await import("fs")).writeFileSync((await import("path")).join((await import("os")).tmpdir(), "rs-import-25k.txt"), line + "\n"); // kept for the notes file
+    // a step must fit comfortably inside one request on the host (300 s there; this machine is the only one measured)
+    expect(slowest).toBeLessThan(120_000);
+    // the whole thing can still be undone as one import
+    const undone = await t.asUser(owner, (tx) => imp.rollbackImport(tx, begun.batchId));
+    expect(undone.done).toBe(true);
+  }, 600_000);
+});
+
+describe("claiming a hand-written item number while other people add items", () => {
+  it("never moves the counter backwards, so automatic numbers never collide (limitation 48)", async () => {
+    const start = Number((await t.asService((tx) => tx`select app.item_seq_last() as n`))[0].n);
+    const failures: string[] = [];
+    let stop = false;
+    // two people adding items as fast as they can
+    const adders = [0, 1].map(async () => { let made = 0; while (!stop) { try { made += (await t.asUser(owner, (tx) => core.createItems(tx, { count: 3, quickName: "concurrent" }))).length; } catch (e) { failures.push(String((e as Error).message)); } } return made; });
+    // meanwhile an import claims hand-written numbers a little ahead of the counter, again and again
+    let claimed = 0, lost = 0;
+    for (let k = 0; k < 40; k++) {
+      const last = Number((await t.asService((tx) => tx`select app.item_seq_last() as n`))[0].n);
+      const parsed = imp.parseCsv(csv([["Item Number", "Name"], [`ITM-${String(last + 200).padStart(6, "0")}`, `claimed ${k}`]]));
+      const r = await t.asUser(owner, (tx) => imp.commitImport(tx, "inventory", { parsed, mapping: imp.autoMap("inventory", parsed.headers), userId: owner }));
+      if (r.imported) claimed++; else { lost++; expect(r.errors[0].message).toMatch(/already in use|just given to another|duplicate/); }
+    }
+    stop = true;
+    const made = (await Promise.all(adders)).reduce((s, n) => s + n, 0);
+    expect(failures).toEqual([]);                                                                               // no automatic insert ever failed
+    expect(claimed + lost).toBe(40); expect(claimed).toBeGreaterThan(0); expect(made).toBeGreaterThan(20);
+    const d = (await t.asService((tx) => tx`select count(*)::int as n, count(distinct item_seq)::int as d, max(item_seq)::int as top from items where item_seq > ${start}`))[0];
+    expect(d.n).toBe(d.d);                                                                                      // no number used twice
+    expect(Number((await t.asService((tx) => tx`select app.item_seq_last() as n`))[0].n)).toBeGreaterThanOrEqual(d.top);
+  }, 120_000);
 });

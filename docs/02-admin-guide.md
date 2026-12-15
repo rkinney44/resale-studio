@@ -2,14 +2,23 @@
 
 For Kaitlyn (the owner) and Rob. It covers who can do what, how to add and remove people, and the Settings and System check screens.
 
-Status in one line: the access rules below are enforced by the database and are **Tested** on a local Postgres 16 database (`tests/core.test.ts`, `tests/team.test.ts` and others). The same rules on a real Supabase project, and the real Supabase sign-in, are **Built, not yet run**.
+Status in one line: the access rules below are enforced by the database and are **Tested** on a local Postgres 16 database (`tests/core.test.ts`, `tests/team.test.ts`, `tests/infra.test.ts` and others). The same rules on a real Supabase project, the real Supabase sign-in, and real email and phone alerts are **Built, not yet run**.
 
 ## How access works
 
 - Every person has one **role**, an on/off switch, an optional **end date**, and a **Can see money** switch.
 - The rules live in the database (row level security), not only on the screens. A person who is turned off, expired or not on the team gets nothing, whatever screen they try.
-- Nothing is available to someone who is not signed in. The only public addresses are the sign-in page, the scheduled job addresses (which need a secret) and `/api/health` (which returns only `{"ok":true}`).
-- Source: migrations `0002_security.sql`, `0170_admin.sql`, `0910_integration.sql`.
+- Nothing is available to someone who is not signed in. The only public addresses are the sign-in page, the password reset page (useless without a one-time link), `/api/health` (which returns only `{"ok":true}`), and the scheduled job and detailed health addresses (which need a secret). Tested: `tests/infra.test.ts` fails if another address becomes public.
+- There is no sign-up. Signing in never puts anyone on the team.
+- Source: migrations `0002_security.sql`, `0170_admin.sql`, `0220_infra.sql`, `0910_integration.sql`.
+
+## How the first owner is created
+
+The owner is not "whoever signs in first". Rob creates the owner once, with a script, when the site is set up ([03 Deployment](03-deployment.md), section 6). Kaitlyn receives a one-time link, opens it, and chooses her own password. From then on only an owner adds people.
+
+- A person who somehow has a sign-in but is not on the team sees an "Almost there" page and no data. Tested.
+- A second owner is added by the owner on the Team screen (role Owner). Rob's script refuses when an owner already exists, unless he asks for a second owner on purpose. Tested.
+- Locked out as the only owner: Rob runs the same script with `--recovery-link` and sends a fresh link.
 
 ## The six roles
 
@@ -67,22 +76,27 @@ Open **More, Team**. Only an owner can do this.
 5. Tap **Add to the team**.
 6. They sign in with that email and password, then change the password under More, Settings, **Change my password**.
 
-Status: Tested in local sign-in mode. In Supabase mode the app creates the sign-in with the service role key on the server. That path is Built, not yet run.
+Status: Tested in local sign-in mode. In Supabase mode the app creates the sign-in with the project's secret key on the server. That path is Built, not yet run.
 
-If the Team screen says `SUPABASE_SERVICE_ROLE_KEY` is missing, new sign-ins cannot be created. Rob fixes that in Vercel (see [03 Deployment](03-deployment.md)).
+If the Team screen says `SUPABASE_SECRET_KEY` is missing, new sign-ins cannot be created. Rob fixes that in Vercel (see [03 Deployment](03-deployment.md)).
 
 ## Changing or removing a person
 
 | To do this | On the Team screen |
 |---|---|
 | Change a role, the money switch, the end date or the name | **Change role or access**, then **Save changes** |
-| Stop access right now | **Turn off access now**. It takes effect immediately, even if they are signed in. |
-| Give access back | **Turn access back on** |
-| Reset a forgotten password | **Set a new password** |
+| Remove a person | **Turn off access now**. It takes effect immediately, even if they are signed in, and their sign-in is blocked. |
+| Give access back | **Turn access back on**. Their sign-in is unblocked. |
+| Reset a forgotten password | **Set a new password**. Or they use **Forgot your password?** on the sign-in page. |
 
-There is no delete button. Turning a person off is how you remove them. Their name stays on past records.
+There is no delete button. Turning a person off is how you remove them. Two things happen:
 
-In Supabase mode the person's sign-in still exists after they are turned off. They can sign in but land on a "not invited" page with no data. To remove the sign-in itself, Rob deletes that user in the Supabase dashboard (Authentication, Users).
+1. **Their data access ends at once.** The database refuses them everything from that moment. Tested.
+2. **Their sign-in is blocked.** They cannot sign in at all, and a session they still have open cannot be renewed. The message on the Team screen says whether this second step went through. If the sign-in service did not answer, the app retries by itself (after page loads, and from the Team screen). Tested with the local stand-in. With Supabase this uses a ban on the user, which is Built, not yet run.
+
+The sign-in is blocked, not deleted, on purpose: their name stays on past records and in the change history, and you can turn them back on. The change history shows "Sign-in blocked" and "Sign-in unblocked".
+
+A helper whose end date passes is blocked the same way.
 
 The database refuses to demote, turn off or delete the only active owner. To step down as owner, make someone else an owner first.
 
@@ -125,6 +139,9 @@ Open **More, Settings**. Everyone sees their own account, **Change my password**
 | Setting | What it does |
 |---|---|
 | Business name, your name | Shown in the app |
+| Time zone (owner only) | Where the business is. "Today", the dates and times on every screen, report days and helper end dates follow it. United States zones are listed first. Tested. |
+| Alerts | Which Heads Up notices also reach you by email or on your phone. See below. |
+| Problems (owner only) | Anything that failed in the last two weeks, in plain words, with how often. See below. |
 | My usual label, barcode style | Default label size and Code 128 bars or QR square. You can still pick a different one each time you print. |
 | Bookkeeping | Shows how cost is matched to each sale. Tick "I've reviewed this with my accountant" and set the date once you have. Until then reports say they have not been reviewed. |
 | AI help | Shows On or Not set up. Never shows the key. |
@@ -132,7 +149,35 @@ Open **More, Settings**. Everyone sees their own account, **Change my password**
 
 Other settings live on their own screens: Photo lists (Photos), Ideas by age (Move It Along), My buying guide (Before I Buy), Choose what I get (Heads Up), fees and rules for each place (Where I Sell), Pricing rules (Listings).
 
-There is no screen for the business time zone. It defaults to America/Chicago. Changing it is a job for Rob (see [03 Deployment](03-deployment.md), Maintenance).
+The business time zone is set in one place: Settings, **Time zone**. It starts as America/Chicago.
+
+## Alerts by email and on your phone
+
+Open **More, Settings, Set up alerts** (owner or partner).
+
+| What | How it works |
+|---|---|
+| Email | Enter the address alerts should go to and save. The urgent one, "Sold but still listed elsewhere", is switched on for email by default. Everything else starts off. |
+| This phone or tablet | Tap **Turn on alerts on this device**. Each device is turned on separately. On an iPhone or iPad, alerts only work from the app on the Home Screen (iOS 16.4 or later; source: https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/, read 2026-12-15). |
+| What to send | One row per kind of notice, with an Email box and a Phone box |
+| Send me a test | Sends one test and tells you exactly what the email or phone service answered |
+| Recently sent | Each alert, whether it was sent, and the reason if it was not |
+
+How it behaves (Tested with stand-in services; real email and phone alerts are **Built, not yet run**):
+
+- Only notices created after you switch a kind on are sent. Turning alerts on never sends a backlog.
+- Each notice is sent once per way of reaching you. If the service is down it is retried after 1, 5, 30 and 120 minutes, then marked "Not sent".
+- Alerts never contain dollar amounts.
+- Until Rob connects an email service the screen says "Email isn't connected yet". You can still choose your settings. Nothing is sent.
+- Which notices appear inside the app is chosen separately, under Heads Up.
+
+## Problems
+
+Open **More, Settings, See recent problems** (owner only; the database shows this list to nobody else).
+
+Each entry says where it happened in the words used on screen, how many times, when, and what to do if anything. "Details for whoever looks after the site" holds the technical message and a reference to quote to Rob. Passwords and keys are blanked out before anything is written down. **Clear this list** empties it.
+
+When a screen fails, the person sees "Something went wrong. Your work is saved up to the last step" with **Try again**, and the failure is recorded here. Recording is Tested. That the live host reports failures the same way is Built, not yet run.
 
 ## System check
 
@@ -141,9 +186,9 @@ Open **More, Settings**, then **Run system check** (owner or partner). It saves 
 | Line | Good result | If it needs attention |
 |---|---|---|
 | Database | Reachable | `DATABASE_URL` is wrong, or the database is paused or down |
-| Photo and file storage | Wrote and read the test file | Bucket missing (run `supabase/storage.sql`), wrong `STORAGE_BUCKET`, or wrong service role key |
-| Sign-in | Supabase sign-in | Supabase URL or anon key missing. "Development sign-in" must never appear on the live site. |
-| Adding people and resetting passwords | Service role key present | `SUPABASE_SERVICE_ROLE_KEY` missing |
+| Photo and file storage | Wrote and read the test file | Bucket missing (run `npm run migrate`), wrong `STORAGE_BUCKET`, or wrong secret key |
+| Sign-in | Supabase sign-in | Supabase URL or publishable key missing, or the site is still using Supabase's older key names. "Development sign-in" must never appear on the live site. |
+| Adding people and resetting passwords | The server key is set | `SUPABASE_SECRET_KEY` missing |
 | AI help | Set up, or Off | Off is fine. Everything works by hand. |
 | Whatnot connection token | A token is set, or Off | Off is fine. Files work without it. |
 | Daily background job | `CRON_SECRET` is set | Not set: reminders and the daily turn-off for helpers do not run by themselves |

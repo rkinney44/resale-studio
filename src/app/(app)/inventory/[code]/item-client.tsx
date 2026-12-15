@@ -234,3 +234,27 @@ export function AddPhotos({ code }: { code: string }) {
     </div>
   );
 }
+
+/** For an item that has a product but no size yet: pick one of the product's sizes and colors, or type a new one. One tap from the "things left" card. */
+export function SetSize({ itemId, code, productId, variants }: { itemId: string; code: string; productId: string; variants: { id: string; size: string; color: string }[] }) {
+  const router = useRouter();
+  const [variant, setVariant] = useState({ variantId: null as string | null, size: "", color: "" });
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, start] = useTransition();
+  const save = () => {
+    setErr(null);
+    if (!variant.variantId && !variant.size.trim()) { setErr("Pick a size, or type one."); return; }
+    start(async () => {
+      const r = await linkProductAction(itemId, code, { productId, ...variant });
+      if (!r.ok) { setErr(r.error); return; }
+      router.refresh();
+    });
+  };
+  return (
+    <div className="space-y-3 rounded-2xl bg-ivory-deep p-3">
+      <VariantPicker variants={variants} value={variant} onChange={setVariant} sizes={COMMON_SIZES} />
+      <ErrorNote>{err}</ErrorNote>
+      <Button type="button" onClick={save} disabled={busy} className="w-full">{busy ? "Saving…" : "Save size"}</Button>
+    </div>
+  );
+}

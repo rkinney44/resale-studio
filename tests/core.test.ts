@@ -242,4 +242,38 @@ describe("listings that cover several identical items", () => {
       expect((await tx`select count(*)::int as n from tasks where listing_id = ${l} and kind = 'delist' and status = 'open'`)[0].n).toBe(1);
     });
   });
+  it("undoing those sales puts the quantity listing, its to-dos and the items back", async () => {
+    await t.asUser(owner, async (tx) => {
+      const ids = (await tx`select id from items where item_code in ('ITM-000040','ITM-000041') order by item_code`).map((r) => r.id as string);
+      const l = (await tx`select listing_id from listing_items where item_id = ${ids[0]}`)[0].listing_id as string;
+      const sales = await tx`select id, item_id from sales where item_id in ${tx(ids)} and status = 'completed'`;
+      const saleOf = (item: string) => sales.find((x) => x.item_id === item)!.id as string;
+      // the last one sold comes back: the listing that was flagged for take-down is live again and the item is listed, not loose stock
+      await core.cancelSale(tx, saleOf(ids[1]), { restoreQuantityListings: true });
+      expect((await tx`select status from listings where id = ${l}`)[0].status).toBe("active");
+      expect((await tx`select count(*)::int as n from tasks where listing_id = ${l} and kind = 'delist' and status = 'open'`)[0].n).toBe(0);
+      expect((await tx`select status from items where id = ${ids[1]}`)[0].status).toBe("listed");
+      // she had already lowered the count for the first sale; undoing that sale asks her to raise it back
+      await tx`update tasks set status = 'done', done_at = now() where listing_id = ${l} and item_id = ${ids[0]} and kind = 'update_quantity' and status = 'open'`;
+      await core.cancelSale(tx, saleOf(ids[0]), { restoreQuantityListings: true });
+      expect((await tx`select status from items where id = ${ids[0]}`)[0].status).toBe("listed");
+      const open = await tx`select kind, title, urgency from tasks where listing_id = ${l} and status = 'open'`;
+      expect(open.length).toBe(1); expect(open[0]).toMatchObject({ kind: "update_quantity", urgency: "normal" }); expect(open[0].title).toMatch(/^Raise the quantity on .* to 2$/);
+      // a "lower the quantity" to-do that is still open when its sale is undone is simply withdrawn
+      const eb = (await tx`select id from channels where key = 'ebay'`)[0].id;
+      await tx`update tasks set status = 'done', done_at = now() where listing_id = ${l} and status = 'open'`;
+      const again = await core.recordSale(tx, { itemId: ids[0], grossCents: 3000, noOrder: true });
+      expect((await tx`select count(*)::int as n from tasks where listing_id = ${l} and kind = 'update_quantity' and status = 'open' and title like 'Lower%'`)[0].n).toBe(1);
+      await core.cancelSale(tx, again.saleId, { restoreQuantityListings: true }); await core.cancelSale(tx, again.saleId, { restoreQuantityListings: true }); // running it twice changes nothing more
+      expect((await tx`select count(*)::int as n from tasks where listing_id = ${l} and status = 'open' and title like 'Lower%'`)[0].n).toBe(0);
+      expect((await tx`select status from items where id = ${ids[0]}`)[0].status).toBe("listed");
+      // a quantity listing closed as sold on the marketplace it sold on is reopened too, with a "check the count" to-do
+      await tx`update tasks set status = 'done', done_at = now() where listing_id = ${l} and status = 'open'`;
+      const s1 = await core.recordSale(tx, { itemId: ids[0], channelId: eb, grossCents: 3000 }), s2 = await core.recordSale(tx, { itemId: ids[1], channelId: eb, grossCents: 3000 });
+      expect((await tx`select status from listings where id = ${l}`)[0].status).toBe("sold");
+      await core.cancelSale(tx, s2.saleId, { restoreQuantityListings: true }); await core.cancelSale(tx, s1.saleId, { restoreQuantityListings: true });
+      expect((await tx`select status from listings where id = ${l}`)[0].status).toBe("active");
+      expect((await tx`select title from tasks where listing_id = ${l} and status = 'open'`).map((r) => r.title)).toEqual(["Check the quantity on eBay: it should be 2"]); // one to-do, with the current count
+    });
+  });
 });

@@ -21,7 +21,7 @@ export default async function EditPurchasePage({ params }: { params: Promise<{ i
     <div className="mx-auto max-w-xl">
       <PageHeader title="Edit purchase" subtitle={l.lot_code} back={`/purchases/${id}`} />
       {data.items.length > 0 && <div className="mb-4"><Notice tone="blush">Changing the amounts here re-spreads the cost across the {data.items.length} {data.items.length === 1 ? "item" : "items"} in this purchase. Costs you set by hand are kept.</Notice></div>}
-      <PurchaseForm action={updatePurchaseAction.bind(null, id)} suppliers={suppliers.map((s) => s.name)} submitLabel="Save changes"
+      <PurchaseForm action={updatePurchaseAction.bind(null, id)} suppliers={suppliers.map((s) => s.name)} submitLabel="Save changes" askReason
         initial={{ supplier: l.supplier_name ?? "", purchase_date: l.purchase_date ?? "", cost_basis: l.cost_basis, merchandise: l.merchandise_cents === null ? "" : dollars(Number(l.merchandise_cents)),
           shipping: amt(l.shipping_cents), tax: amt(l.tax_cents), discount: amt(l.discount_cents), qty: l.qty_purchased == null ? "" : String(l.qty_purchased),
           payment_method: l.payment_method ?? "", return_eligible: l.return_eligible, return_deadline: l.return_deadline ?? "", notes: l.notes ?? "" }} />

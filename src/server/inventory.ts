@@ -4,7 +4,7 @@
 import type { Tx } from "@/lib/db";
 import { classifyScan, fmtCode } from "@/lib/codes";
 import { UserError, createBatch, createItems, findLocation, moveItems, resolveScan, setItemCost } from "@/server/core";
-import { CONDITION_VALUES, MANUAL_STATUSES, PAGE_SIZE, PHOTO_TEMPLATE_VALUES, STATUS_GROUPS, allowedStatusChanges, type ManualStatus } from "@/app/(app)/inventory/shared";
+import { CONDITION_VALUES, EXTRA_STATUS_FILTERS, MANUAL_STATUSES, NEEDS_FILTERS, PAGE_SIZE, PHOTO_TEMPLATE_VALUES, PLACE_FILTERS, STATUS_GROUPS, allowedStatusChanges, type ManualStatus } from "@/app/(app)/inventory/shared";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Frag = any;
@@ -54,6 +54,10 @@ export type ItemCard = {
 export type ItemFilters = {
   q?: string | null; status?: string | null; locationId?: string | null; variantId?: string | null;
   noPhotos?: boolean; noShelf?: boolean; costUnknown?: boolean;
+  /** where it physically is: shelf | noshelf | station (see PLACE_FILTERS) */
+  place?: string | null;
+  /** what it still needs: photos | product | listing | backlog (see NEEDS_FILTERS) */
+  needs?: string | null;
   /** keyset pagination: only items with a number below this one */
   before?: number | null; limit?: number;
 };
@@ -64,28 +68,32 @@ const CARD_COLUMNS = (tx: Tx): Frag => tx`
   coalesce(p.brand, i.quick_attrs->>'brand') as brand,
   coalesce(nullif(v.size,''), i.quick_attrs->>'size') as size, nullif(v.color,'') as color,
   i.product_id, p.product_code, l.code as location_code,
-  (select ph.storage_path from photos ph where ph.item_id = i.id order by ph.sort, ph.created_at limit 1) as photo_path,
+  (select coalesce(ph.display_path, ph.storage_path) from photos ph where ph.item_id = i.id order by ph.sort, ph.created_at limit 1) as photo_path,
   (select count(*)::int from photos ph where ph.item_id = i.id) as photo_count,
-  greatest(0, (current_date - coalesce(i.received_at, i.created_at)::date))::int as age_days`;
+  app.age_days(i.received_at, i.created_at) as age_days`;
 
 /**
  * Search and filter items, newest first, one page at a time. Never loads everything.
- * The matching runs in the database function app.inv_search_ids (see 0110_inventory.sql for why), which returns one page of ids;
- * the rows themselves are then read here under the normal row level security.
+ * The matching runs in the database (app.inv_search_page and app.inv_search_total in 0270_ops.sql; see 0110_inventory.sql for why),
+ * which returns one page of ids and, separately, the size of the whole result; the rows themselves are then read here under the
+ * normal row level security. `total` is always the count of everything that matches, never the length of the page.
  * One box matches brand, size, color, product name, model, category, item number ("ITM-000123" or "123"),
  * product number ("PRD-000012"), purchase number, barcode and quick name. Every word typed must match something.
  */
-export async function searchItems(tx: Tx, f: ItemFilters, opts: { canFin: boolean }): Promise<{ items: ItemCard[]; nextBefore: number | null; exact: ItemCard | null }> {
+export async function searchItems(tx: Tx, f: ItemFilters, opts: { canFin: boolean; withTotal?: boolean }): Promise<{ items: ItemCard[]; nextBefore: number | null; exact: ItemCard | null; total: number | null }> {
   const limit = Math.min(Math.max(f.limit ?? PAGE_SIZE, 1), 200);
   const words = (f.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 6).map((w) => w.slice(0, 60));
-  const group = STATUS_GROUPS.find((g) => g.key === f.status);
-  const params = {
+  const group = [...STATUS_GROUPS, ...EXTRA_STATUS_FILTERS].find((g) => g.key === f.status);
+  const filter = {
     words, statuses: group ? group.statuses : null,
     location: isUuid(f.locationId) ? f.locationId : null, variant: isUuid(f.variantId) ? f.variantId : null,
     no_photos: !!f.noPhotos, no_shelf: !!f.noShelf, cost_unknown: !!f.costUnknown && opts.canFin,
-    before: f.before && Number.isFinite(f.before) ? Math.floor(f.before) : null, limit: limit + 1,
+    place: PLACE_FILTERS.some((p) => p.key === f.place) ? f.place : null, needs: NEEDS_FILTERS.some((n) => n.key === f.needs) ? f.needs : null,
   };
-  const hits = await tx<{ id: string; item_seq: number }[]>`select id, item_seq from app.inv_search_ids(${tx.json(params)})`;
+  const params = { ...filter, before: f.before && Number.isFinite(f.before) ? Math.floor(f.before) : null, limit: limit + 1 };
+  const hits = await tx<{ id: string; item_seq: number }[]>`select id, item_seq from app.inv_search_page(${tx.json(params)})`;
+  // the whole result, counted in the database with the same filter (never the page length); skipped only when a caller says it doesn't need it
+  const total = opts.withTotal === false ? null : Number((await tx`select app.inv_search_total(${tx.json(filter)}) as n`)[0].n);
   const pageIds = hits.slice(0, limit).map((h) => h.id);
   const cards = (ids: Frag) => tx<ItemCard[]>`
     select ${CARD_COLUMNS(tx)}
@@ -103,7 +111,7 @@ export async function searchItems(tx: Tx, f: ItemFilters, opts: { canFin: boolea
     const code = normalizeItemCode(words[0]);
     if (code) exact = (await cards(tx`i.item_code = ${code}`))[0] ?? null;
   }
-  return { items, nextBefore: hits.length > limit && items.length ? items[items.length - 1].item_seq : null, exact };
+  return { items, nextBefore: hits.length > limit && items.length ? items[items.length - 1].item_seq : null, exact, total };
 }
 
 // ---------- item detail ----------
@@ -123,7 +131,7 @@ export async function getItemDetail(tx: Tx, rawCode: string, opts: { canFin: boo
            coalesce(p.name, i.quick_name, 'Unidentified item') as display_name,
            l.code as location_code, l.name as location_name, l.kind as location_kind,
            ll.lot_code, ll.supplier_name, ll.purchase_date,
-           greatest(0, (current_date - coalesce(i.received_at, i.created_at)::date))::int as age_days
+           app.age_days(i.received_at, i.created_at) as age_days
     from items i
     left join products p on p.id = i.product_id
     left join variants v on v.id = i.variant_id
@@ -132,8 +140,8 @@ export async function getItemDetail(tx: Tx, rawCode: string, opts: { canFin: boo
     where i.item_code = ${code}`)[0];
   if (!item) return null;
 
-  const photos = await tx<{ id: string; storage_path: string; shot_type: string; created_at: Date }[]>`
-    select id, storage_path, shot_type, created_at from photos where item_id = ${item.id} order by sort, created_at limit 60`;
+  const photos = await tx<{ id: string; storage_path: string; display_path: string | null; needs_display_copy: boolean; shot_type: string; created_at: Date }[]>`
+    select id, storage_path, display_path, needs_display_copy, shot_type, created_at from photos where item_id = ${item.id} order by sort, created_at limit 60`;
   const movements = await tx<{ id: number; from_code: string | null; to_code: string | null; reason: string; moved_at: Date; moved_by_name: string | null }[]>`
     select m.id, lf.code as from_code, lt.code as to_code, m.reason, m.moved_at, nullif(pr.display_name, '') as moved_by_name
     from item_movements m
@@ -248,6 +256,10 @@ export async function resolveBin(tx: Tx, raw: string): Promise<{ id: string; cod
   return loc;
 }
 
+/** How many shelves and bins exist in all (the pickers show at most `limit` of them and say so when there are more). */
+export async function locationsTotal(tx: Tx): Promise<number> {
+  return (await tx`select count(*)::int as n from locations where not archived and kind not in ('room','zone')`)[0].n as number;
+}
 export async function listLocations(tx: Tx, limit = 600) {
   return [...(await tx<{ id: string; code: string; name: string | null; kind: string }[]>`
     select id, code, name, kind from locations where not archived and kind not in ('room','zone') order by code limit ${limit}`)];
@@ -350,8 +362,13 @@ export async function deleteVariant(tx: Tx, variantId: string) {
 
 export type ProductCard = { id: string; product_code: string; name: string; brand: string | null; category: string | null; archived: boolean; photo_template: string; variant_count: number; on_hand: number; total: number; photo_path: string | null };
 
-export async function listProducts(tx: Tx, f: { q?: string | null; archived?: boolean; offset?: number; limit?: number }): Promise<{ products: ProductCard[]; hasMore: boolean }> {
-  const limit = Math.min(Math.max(f.limit ?? 40, 1), 100), offset = Math.max(f.offset ?? 0, 0);
+/**
+ * Products, newest first, one page at a time with keyset paging: `before` is the product number of the last row already shown
+ * (returned as `nextBefore`), so a page never repeats or skips a product when new ones are added meanwhile.
+ * `total` is the count of everything that matches. `offset` is still accepted for older callers.
+ */
+export async function listProducts(tx: Tx, f: { q?: string | null; archived?: boolean; offset?: number; limit?: number; before?: number | null }): Promise<{ products: ProductCard[]; hasMore: boolean; nextBefore: number | null; total: number }> {
+  const limit = Math.min(Math.max(f.limit ?? 40, 1), 100), offset = f.before ? 0 : Math.max(f.offset ?? 0, 0);
   let where: Frag = tx`p.archived = ${!!f.archived}`;
   for (const w of (f.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 6)) {
     const m = w.match(/^PRD-?(\d{1,12})$/i);
@@ -359,19 +376,22 @@ export async function listProducts(tx: Tx, f: { q?: string | null; archived?: bo
     const like = `%${likeEsc(w.toLowerCase())}%`;
     where = tx`${where} and ((coalesce(p.brand,'') || ' ' || p.name || ' ' || coalesce(p.model,'') || ' ' || coalesce(p.category,'')) ilike ${like} or p.upc = ${w})`;
   }
-  const rows = await tx<ProductCard[]>`
-    select p.id, p.product_code, p.name, p.brand, p.category, p.archived, p.photo_template,
+  const total = (await tx`select count(*)::int as n from products p where ${where}`)[0].n as number;
+  const before = f.before && Number.isFinite(f.before) ? tx`and p.product_seq < ${Math.floor(f.before)}` : tx``;
+  const rows = await tx<(ProductCard & { product_seq: number })[]>`
+    select p.id, p.product_code, p.product_seq, p.name, p.brand, p.category, p.archived, p.photo_template,
            (select count(*)::int from variants v where v.product_id = p.id) as variant_count,
            c.on_hand, c.total,
-           coalesce((select ph.storage_path from photos ph where ph.product_id = p.id order by ph.sort, ph.created_at limit 1),
-                    (select ph.storage_path from items i join photos ph on ph.item_id = i.id where i.product_id = p.id order by i.item_seq desc limit 1)) as photo_path
+           coalesce((select coalesce(ph.display_path, ph.storage_path) from photos ph where ph.product_id = p.id order by ph.sort, ph.created_at limit 1),
+                    (select coalesce(ph.display_path, ph.storage_path) from items i join photos ph on ph.item_id = i.id where i.product_id = p.id order by i.item_seq desc limit 1)) as photo_path
     from products p
     cross join lateral (
       select count(*) filter (where i.status in ('in_stock','processing','listed','reserved','returned'))::int as on_hand, count(*)::int as total
       from items i where i.product_id = p.id) c
-    where ${where}
+    where ${where} ${before}
     order by p.product_seq desc limit ${limit + 1} offset ${offset}`;
-  return { products: rows.slice(0, limit), hasMore: rows.length > limit };
+  const page = rows.slice(0, limit);
+  return { products: page.map((r) => { const card: ProductCard & { product_seq?: number } = { ...r }; delete card.product_seq; return card as ProductCard; }), hasMore: rows.length > limit, nextBefore: rows.length > limit && page.length ? page[page.length - 1].product_seq : null, total };
 }
 
 export async function getProduct(tx: Tx, id: string) {

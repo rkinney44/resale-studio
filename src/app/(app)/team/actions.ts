@@ -3,7 +3,7 @@ import { revalidatePath } from "next/cache";
 import { requireAdmin } from "@/lib/auth";
 import { run } from "@/lib/action";
 import { UserError } from "@/server/core";
-import { addMember, authAdmin, checkNewMember, checkPassword, logPasswordReset, updateMember } from "@/server/team";
+import { addMember, authAdmin, checkNewMember, checkPassword, logPasswordReset, syncSignInBlocks, updateMember } from "@/server/team";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
 
@@ -45,8 +45,13 @@ export async function setActive(fd: FormData) {
   const ctx = await requireAdmin();
   const on = str(fd, "active") === "1";
   const res = await run(async () => {
-    await ctx.db((tx) => updateMember(tx, str(fd, "user_id"), { active: on }));
-    return on ? "Access is back on." : "Access is off. They can't see or do anything now.";
+    const userId = str(fd, "user_id");
+    await ctx.db((tx) => updateMember(tx, userId, { active: on }));
+    // The database already refuses a turned-off person everything. This also closes (or reopens) the sign-in itself.
+    const sync = await syncSignInBlocks().catch(() => null);
+    const failed = !sync || sync.failed.some((f) => f.user_id === userId);
+    if (on) return failed ? "Access is back on, but their sign-in is still blocked because the sign-in service didn't answer. It is retried automatically; if they can't sign in within the hour, tell whoever looks after the site." : "Access is back on. They can sign in again.";
+    return failed ? "Access is off. They can't see or do anything now. Their sign-in itself couldn't be blocked just now (the sign-in service didn't answer); that is retried automatically." : "Access is off and their sign-in is blocked. They can't sign in at all now.";
   });
   revalidatePath("/team");
   return res;

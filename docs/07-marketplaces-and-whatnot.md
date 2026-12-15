@@ -2,178 +2,120 @@
 
 For Kaitlyn and Rob.
 
-**Status in one line:** the app is the record of what you own and what sold. It does **not** post, change or remove anything on any marketplace. Everything marketplace-facing is manual or by spreadsheet file. The Whatnot API client exists but has **never been called**, and a Whatnot listing file made by the app has **never been uploaded to Whatnot**.
+**Status in one line:** Whatnot works today through files: the listing file you upload to Whatnot, and Whatnot's reports you upload here. The Whatnot connection (API) is built but has **never been run against a real Whatnot account**, so every part of it is "Built, not yet run". Nothing on any other marketplace is automatic.
 
-| Piece | Status |
-|---|---|
-| Where I Sell, listing drafts, approval, take-down to-dos | Tested (logic). Screens load in the browser test. |
-| Whatnot listing file (CSV) columns and values | Tested against Whatnot's own US template file, read 2026-12-15 |
-| Whatnot accepting a file made by the app | Built, not yet run |
-| Whatnot sales report import and show reconciliation | Tested with files built from Whatnot's documented columns. A real report file: Built, not yet run. |
-| Whatnot payout file import | Tested as a generic import. Whatnot publishes no payout file layout that was found. |
-| Whatnot API connection (Test connection, reading orders, shows, reports) | Built, not yet run |
-| Sending anything to Whatnot through the API | Not built (functions exist, nothing calls them) |
-| Any other marketplace connection | Not built. Manual and CSV only. |
-| Scraping, bots, anything that hides commercial activity | Not built, on purpose |
+Labels used: **Tested** (run here, against a real local database), **Built, not yet run** (needs a real Whatnot account, token or file), **Not built**. Automated tests are never proof that the Whatnot integration works: the API tests run against a fake server written from Whatnot's documentation, and the report tests use files built from Whatnot's documented columns.
 
-## Where I Sell (channel management)
+## Sources (read 2026-12-15)
 
-Open **More, Where I Sell**. The app starts with ten places: Whatnot, eBay, Poshmark, Mercari, Depop, Facebook Marketplace, Shopify, Direct sales, Consignment and Vinted (historical). You can add your own.
+Whatnot developer documentation:
+- Introduction: https://developers.whatnot.com/getting-started/introduction (base URL `https://api.whatnot.com/seller-api/rest/v2`; links the legacy GraphQL docs)
+- Authentication: https://developers.whatnot.com/getting-started/authentication (personal access tokens, "Only the account owner can create and manage tokens"; no statement about seller eligibility)
+- Rate limits: https://developers.whatnot.com/getting-started/rate-limits (10 requests per second per seller per app; `Retry-After`; `RateLimit-*` headers; exponential backoff with jitter)
+- Errors: https://developers.whatnot.com/errors (problem types such as `seller-not-approved`, `product-creation-disabled`, `inventory-writes-disabled`, `missing-scope`, `unauthenticated`, `rate-limited`)
+- OpenAPI description, version 2.0.0: https://developers.whatnot.com/api-reference/openapi.json (orders, order items, shipments, shipment items, products, variants, inventory set/adjust, merchandising, shows, reports)
+- Reports and the Financial report layout: https://developers.whatnot.com/reports (32 columns; nine `transaction_type` values; "transaction_amount … Negative for charges and refunds"; `coupon_cost` negative when a coupon applied; the sign of the fee columns is **not** stated)
 
-Every place starts with **no fees and no rules filled in**. The app does not ship with fee percentages or policy claims, because those change. You enter what you have confirmed on the marketplace's own pages.
+Whatnot Help Center:
+- Bulk listing: https://help.whatnot.com/hc/en-us/articles/7440530071821 (exact-match values, public https image links, drafts vs temporary listings, re-upload makes duplicates, desktop web only; no row limit stated)
+- Seller Weekly Orders Report: https://help.whatnot.com/hc/en-us/articles/36772664621837 (same transaction rows as the Financial report, spaced column names; excludes payouts)
+- Ledger / Transactions page: https://help.whatnot.com/hc/en-us/articles/44413003987981 (export of up to 31 days including payouts; the export's columns are not listed)
+- Seller Statements: https://help.whatnot.com/hc/en-us/articles/25660406868109
+- Export livestream report: https://help.whatnot.com/hc/en-us/articles/36107067835533 (CSV with fees per show; columns not listed)
 
-| Field | What to enter | What the app does with it |
-|---|---|---|
-| Account status | Not set up, active, restricted, suspended, closed, historical | Drafts cannot be started for a place that is restricted, suspended, closed, not set up, historical or turned off. The reason is shown. |
-| Turned on | Whether you sell there now | Only on, active places count for "Ready to list" |
-| Fee rates | Marketplace fee percent, payment fee percent and fixed payment fee, from the marketplace's fee page | Used to **estimate** fees on a sale when you do not type the real ones. Estimates are always labeled. |
-| "I checked these" | Tick when you have confirmed the fee numbers | Stops the "fees not set" notice, including for places with no fees |
-| Commercial selling allowed, categories, photo rules, listing restrictions | Your notes from the marketplace's rules | Shown when you draft a listing. Photo rules can flag a draft that needs the item's own photos. |
-| Several identical items in one listing | Yes, no, or not sure | A quantity listing needs this to be yes |
-| Cross-listing allowed | Yes, no, or not sure | "No" on either place blocks listing the same item on both. "Not sure" gives a warning. |
-| How you work with it | Manual, file, or API | A note only. It does not create a connection. |
-| Last policy review date | When you last checked their rules | A gentle reminder when it is missing or older than 90 days |
+Still unknown after reading them: whether Kaitlyn's seller account can create a token at all (the legacy site says applications are closed; the current site says nothing either way), the sign of fee columns in a real report, and what an appealed refund row means for her money.
 
-Only an owner or partner can change these. Changes are recorded in the change history.
+## Integration matrix
 
-Fee percentages and marketplace policies are not stated in these docs. Check current terms on each marketplace.
+"API" and "Report file" say what Whatnot officially offers. "Here today" says how Resale Studio does it. "Status" is what has actually been verified.
 
-## The manual workflow (any marketplace)
+| Area | Whatnot API | Whatnot report file | Here today | Status |
+|---|---|---|---|---|
+| Product synchronization | Yes: create, read, update, delete products (`/products`) | Bulk listing CSV (upload on whatnot.com) | **File:** the listing file. **API (optional):** create prepared listings, after the owner approves a dry-run list, only with `WHATNOT_LIVE_SYNC=enabled` | File columns: Tested against Whatnot's template. Upload to Whatnot: Built, not yet run. API push: Built, not yet run |
+| Product variants | Yes: up to 3 options; variants read and patched (SKU, external id, price), not created one by one | No variant columns; one row per size/color | **File:** one row per product + size/color. **API:** SKU and price patch for linked variants, after approval | File: Tested. API: Built, not yet run |
+| Inventory quantities | Yes: `/inventory/set` and `/inventory/adjust`, 10 per call, idempotency keys | Quantity column on upload only | **By hand** (Listings to update) or **API** set-quantity after approval, from what is available here | API: Built, not yet run |
+| Individual item identification | SKU per variant; order items report the SKU sold | `sku` column (blank unless a SKU was entered on the listing) | One-of-a-kind items use the item number as SKU; identical items use the product + size SKU, and the physical unit is **scanned at picking** | Tested (matching, scan-to-assign) |
+| Listing preparation | Draft = a product not yet merchandised | Inventory import arrives as drafts | **File**, with "Needs your choice" for required values the app can't work out, and a first-upload checklist | Tested (file); Whatnot's acceptance: Built, not yet run |
+| Live show preparation | Read shows; add/remove products to shows. No endpoint creates a show | Show import makes temporary listings | **File:** a show's lineup as a listing file with label numbers in titles | Tested (file); upload: Built, not yet run |
+| Orders | Yes: list, read, items, cancel | Each row has `order_id` | **File** (Financial or Weekly Orders report) and **API** "Read orders from Whatnot". Both use the same order-line keys, so an order is never counted twice | File and API pipeline: Tested on files built from the docs and a fake server. Real: Built, not yet run |
+| Sales transactions | Orders carry price, no fees | `ORDER_EARNINGS` rows | Every sale through `core.recordSale`; a sale recorded live gets its real numbers filled in | Tested on documented layout; real file: Built, not yet run |
+| Marketplace fees | Not on orders | `commission_fee`, `commission_tax`, `processing_fee`, `processing_fee_tax` (sign undocumented) | **File only.** Checked against the row's own total; otherwise shown "Please check" and needs her OK | Tested; real signs unconfirmed |
+| Refunds | Not documented as a resource | `ORDER_REFUND` (negative) | `core.recordRefund` on the order's sale; several items on the order → Needs review | Tested; real file: Built, not yet run |
+| Shipping adjustments | Shipments carry `seller_paid_shipping_cost` | `SHIPPING_CHARGE`, `ORDER_REFUND_SHIPPING_COSTS`, `CARRIER_ADJUSTMENT`, `CARRIER_ADJUSTMENT_REFUND`; `seller_shipping_charge` on earnings rows | `core.recordAdjustment` (signed from her side). A shipping charge equal to the earnings row's shipping is counted once. API shipment cost is compared, never added | Tested; real file: Built, not yet run |
+| Fulfillment records | Shipments: tracking, label, status | `shipment_id` only | **API:** tracking number onto the order when it has none. **Here:** pick and pack by scanning; Packed only when every line has its unit and was scanned | Pick/pack: Tested (server). API: Built, not yet run |
+| Inventory reconciliation | Variant quantities readable | None | **Needs review**: sold on Whatnot but listed elsewhere, Whatnot listing quantity ≠ available units, report rows with no match, show sales missing from a later report | Tested |
+| Tips | No | `TIP` rows | `core.recordAdjustment` (tip, adds to revenue) | Tested |
+| Payouts | **No** | Not in the Financial or Weekly report. The Ledger export includes them, columns undocumented | By hand, or the generic payout import (choose the date and amount columns) | Tested as a generic import |
+| Appealed refunds | No | `APPEALED_ORDER_REFUND(_SHIPPING_COSTS)`, meaning undocumented | **Needs review**, never assumed | Tested |
 
-1. **Draft.** More, Listings, start a draft for an item and choose the place.
-2. **Write and price.** Facts from the item show as "Verified by you". Price ideas come only from sold examples you enter, your own past sales of that product, or your own pricing rules. With none of those, the app gives no suggestion and says why.
-3. **Approve.** A draft needs a title, a price, a place that is not blocked, and every AI-written field edited or confirmed.
-4. **Post it yourself.** Copy the text and use **Download photos**. Post on the marketplace.
-5. **Mark as listed.** Tap **I posted it. Mark as listed**, with the link if you like.
-6. **When it sells,** record the sale (More, Sales, Record a sale) or import the marketplace's sales file.
-7. **Take it down elsewhere.** If the item is still listed on another place, an urgent "Take these down now" to-do appears on Orders. Remove that listing on the marketplace, then tap **Done, I removed it**.
+## Automatic or by hand (what the Whatnot page shows)
 
-Listing one item in several places is allowed unless a place says no. The safety net is step 7: the app cannot remove a listing for you, so the to-do is urgent and also shows in Heads Up.
+The **Connection** tab on the Whatnot page has an "Automatic or by hand" panel. A row says **Automatic** only after a real call to Whatnot for that job has worked at least once (recorded with the time). Until then every row says **Manual** and explains the file or hand step. Today, with no token, everything is Manual. There is no timer: "Read orders" and "Read shipments" run when tapped.
 
-### Listings that cover several identical items
+## Files: the listing file
 
-When one unit of a quantity listing sells (Tested: `tests/core.test.ts`, "asks her to lower the count elsewhere when one sells, and to take it down when the last one sells"):
+On the Whatnot page, **Files and imports**. Columns and allowed values are Whatnot's US bulk-listing template (read 2026-12-15). One-of-a-kind items are one row each with the item number as SKU; "Combine" puts identical items of the same product and size/color in one row with a quantity.
 
-- On the place where it sold, nothing is asked of you. That marketplace lowers its own count.
-- On every other place where the same listing is live, you get an urgent to-do: "Lower the quantity on ... to N", or a take-down to-do when the last one sold.
-- The app never changes the marketplace's count itself.
+- **Needs your choice.** Whatnot requires category, sub category (when the category has them), shipping weight, a price and, for clothing-type categories, a condition. When Resale Studio can't work one out, the row is listed as "Needs your choice" with a box to fill it. The download stays locked until they are chosen or she ticks "Download anyway, I'll fill these in on Whatnot". Nothing is guessed.
+- **Empty on purpose:** Image URL columns (photos are private here; Whatnot needs public links) and Cost Per Item (costs stay private). The screen says so.
+- **First upload checklist** with a box to paste Whatnot's exact refusal message; it is saved with the date.
 
-Note: an earlier builder note said quantity listings were not handled when a unit sells. The code in `src/server/core.ts` does handle it as described above. This has not been seen in a browser.
+## Files: Whatnot's reports
 
-## The CSV workflow (any marketplace)
+Upload the Financial report (developers.whatnot.com/reports) or the Weekly Orders report (help article 36772664621837). Any other layout works after matching columns by hand.
 
-| Direction | How |
-|---|---|
-| Sales in | More, Import & Export, import Sales. Map the marketplace's columns to the app's fields. Leave fee columns unmapped if the file has none and fees are estimated. See [06 Data import and export](06-data-import-export.md). |
-| Inventory out | More, Import & Export, Download inventory. A plain spreadsheet you can reshape for another site's bulk upload. |
-| Old Vinted sales | Import Sales and choose Vinted (historical) for the whole file |
+1. **Preview (changes nothing):** every row is listed by type with its count and file amount, the net effect on revenue, fees and shipping you paid, and per row what it will do.
+2. **Every row type is handled:**
+   - `ORDER_EARNINGS`: a new sale, or the real fees and order number for a sale already recorded (live show, by hand, or an earlier API read). One physical item named by item number is tied to that item. "One of these" (several identical units available) is recorded with no unit: **you'll scan the one you actually pick.** Exactly one available unit is tied directly.
+   - `ORDER_REFUND`: a refund on the order's sale.
+   - `TIP`, `SHIPPING_CHARGE`, `ORDER_REFUND_SHIPPING_COSTS`, `CARRIER_ADJUSTMENT`, `CARRIER_ADJUSTMENT_REFUND`: adjustments, signed from her side.
+   - `APPEALED_ORDER_REFUND`, `APPEALED_ORDER_REFUND_SHIPPING_COSTS`, any unknown type, unmatched orders, unreadable rows: **Needs review**, with the raw row.
+3. **Please check:** rows whose reading the documentation doesn't settle (fees with no total to check against, refunds, shipping charges, a multi-quantity price) are marked; the import waits until she ticks "These look right". A sale whose numbers don't add up to Whatnot's own total is refused and goes to Needs review.
+4. **Price differences** against a sale recorded during a show: per row (or for all) "Use Whatnot's number", applied through the sale-correction path with a reason in its history. Unticked, her number stays and the difference goes to Needs review, where the same button is offered.
+5. **Re-importing** the same file creates nothing. Sales, refunds and adjustments have separate keys, so a refund never collides with its sale.
+6. **Undo an import** (Imports list): shows each change and whether it can be undone. Sales it created are undone (item, order and listings put back), filled-in numbers are put back, prices it changed go back, refunds are reversed, adjustments removed, review items set aside. A change that is no longer safe (the order shipped, the sale was changed afterwards) is left as it is with the reason. The file can then be imported again.
 
-## Whatnot
+## Needs review
 
-Whatnot is the first marketplace with dedicated support. The Whatnot page is opened from a show ("Make the Whatnot listing file"), from Live Shows, or from Import & Export. It is not in the More menu.
+The **Needs review** tab (also counted for Home through `needsReviewCount`). Items and their actions: **Match to an item** (records the report row with that item), **Match to a sale or order** (a refund goes onto it, anything else becomes an adjustment on it), **Record as an adjustment**, **Use Whatnot's number**, **Mark expected** with a reason. Listing findings (sold on Whatnot but still listed elsewhere; Whatnot quantity ≠ available) are visible to anyone who can open the page; money items only to people with money access.
 
-### What Whatnot's API supports
+## Picking and packing "one of these"
 
-Researched by the builder from Whatnot's official developer site on 2026-12-15 and recorded in `docs/_notes/whatnot.md`. Sources: https://developers.whatnot.com/ , https://developers.whatnot.com/getting-started/authentication , https://developers.whatnot.com/api-reference/openapi.json , https://developers.whatnot.com/reports , https://developers.whatnot.com/changelog (all read 2026-12-15).
+`/orders/pick` and the pack step of each order. A line tied to an item shows its shelf/bin in large type and only accepts that item. A "one of these" line shows the product, size and color and every bin holding a matching available unit. Scanning one ties it to the order for good (until "Put it back" before shipping). A different product or size is refused with what was expected, with an explicit "It's the right item, the record is wrong" button that uses it anyway and raises a review item. Held, damaged, returned-but-not-checked and sold units are refused with the reason. **Packed** stays off until every line has its unit and was scanned; a link prints the 4 x 6 label. Scans made without a connection are kept on the phone and sent later. Works for a fulfillment assistant with no money access (Tested at the server level; Built, not yet run on a phone).
 
-The Seller API is a REST API that uses a personal access token created by the account owner in Whatnot's developer dashboard.
+## Live shows
 
-| Area | In Whatnot's docs? | Notes from the research |
-|---|---|---|
-| Products | Yes | Create, read, update, delete. The docs list refusals such as "seller not approved", so not every account can write. |
-| Variants (size, color) | Yes | Up to 3 options per product. Variants are read and updated, not created one by one. |
-| SKUs | Yes | Each variant has a SKU. Order items report the SKU sold. |
-| Inventory quantities | Yes | Set or adjust, up to 10 variants per call |
-| Buy It Now listings | Yes | |
-| Auctions | Yes | Auctions sell only in shows |
-| Draft listings | Partly | No separate draft resource. A new product is a draft until it is published. |
-| Live shows | Partly | Read shows and show results, add or remove products. No endpoint creates or schedules a show. |
-| Orders | Yes | List, read, cancel. Buyer details need extra approval from Whatnot. |
-| Shipments | Yes | Read, generate a label, add tracking |
-| Sales reporting | Yes | Request a Financial report as a CSV. Whatnot says financial data can lag by up to 24 hours. |
-| Fees | Partly | Not on the order. Only in the Financial report CSV. |
-| Payouts | **No** | Nothing about payouts appears in the docs or the API description |
+Before: build the lineup, print show labels, make the show's listing file. During: taps are kept on the device (the app's offline queue) and survive a reload, a closed tab or a restart of the iPad; undo uses the standard sale undo. A partner without money access can still run the show. After: end the show, import Whatnot's report on the show page, then "How the show did" shows Complete, Uses estimates or Incomplete, with reasons (the same rule as the reports).
 
-Two open questions the research could not settle:
+## Connecting the API (optional)
 
-- **Whether Kaitlyn's seller account can use the API at all.** Whatnot's older developer site still says it is not accepting new applicants. The current site does not say that. This is unknown until she tries the connection steps below.
-- **Plan terms, limits and fees.** Check current terms with Whatnot.
+1. On a computer, signed in to Whatnot as the account owner, open the developer dashboard's Personal access tokens tab (https://www.whatnot.com/dashboard/developer?tab=tokens). If it isn't available for the account, the API isn't open to it. Keep using files.
+2. Generate a token named "Resale Studio" with **read** permission for orders, shipments, inventory, merchandising, shows and reports. Leave write permissions off unless you want to try sending quantities.
+3. Copy it (shown once). Rob adds `WHATNOT_API_TOKEN` in Vercel's Environment Variables for Production and redeploys.
+4. On the Whatnot page, Connection tab: **Test connection**.
+5. **Read orders from Whatnot**. Check the result against Whatnot's order list. Then import the Financial report for the same days; those orders should say "Fills in a recorded sale", never "New sale".
+6. Only if you want quantities sent: give the token `write:inventory`, set `WHATNOT_LIVE_SYNC=enabled`, then "Show what would change", read the list, and approve. Each batch needs its own approval.
 
-### What the app does with the API today
+Never paste the token into a chat, an email, the app or the code. If it leaks, delete it in Whatnot's dashboard.
 
-| Function | Status |
-|---|---|
-| "Test connection" on the Whatnot page | Built, not yet run |
-| Reading products, orders, shows, show results, reports | Built, not yet run. No screen uses these yet beyond the test. |
-| Creating products, setting quantities, publishing | Built as guarded functions that nothing calls. They also need `WHATNOT_LIVE_SYNC=enabled`. Treat as Not built. |
-| Turning API orders into sales automatically | Not built. Orders carry no fees, so sales come from the Financial report file. |
-| Shipments, labels, tracking, webhooks, payouts | Not built |
+## Supervised first real import (do this once, with Rob)
 
-So today Whatnot works through files. A token is optional.
+Use the development site first, with a short date range (one show or a few days).
 
-### Connection steps (optional)
+1. Download the Financial report from Whatnot for those days. Also open Whatnot's own totals for the same days (Seller Hub statements or the Ledger page).
+2. Upload it. Before importing, write down from the preview: the rows by type, and the revenue, fees and shipping totals.
+3. Check by hand against Whatnot, for at least three sales: price, coupon, commission plus its tax, processing fee plus its tax, shipping you paid. Are fees positive or negative in the file? Does the preview say "Checked against Whatnot's own total" on those rows? If any row says "numbers don't add up", stop and send Rob that row.
+4. Check one refund row, one shipping charge row and one tip if the file has them: does the effect shown match what Whatnot's Ledger shows for that order?
+5. Import. Then compare: the sum of fees on those sales on the Money page with Whatnot's fees for the period; tips; shipping. Differences go in a note to Rob.
+6. Open Needs review and look at each item. Appealed refunds and unknown row types are expected there.
+7. Import the same file again: it must say everything is already imported.
+8. If anything is wrong: Imports, Undo this import. Check that the sales and items are back as before.
+9. Note in the app (first-upload checklist box, or a note to Rob) what was confirmed: fee sign, date format, how shipping showed up.
 
-1. On a computer, signed in to Whatnot as the account owner, open the developer dashboard's Personal access tokens tab (https://www.whatnot.com/dashboard/developer?tab=tokens). If that page is not available for the account, the API is not open to it yet. Keep using the files.
-2. Generate a new token. Name it Resale Studio. Give it **read** permission for inventory, merchandising, orders, shows and reports. Leave every write permission off. Pick an expiration you are comfortable with.
-3. Copy the token right away. Whatnot shows it once.
-4. Rob: in Vercel, open the project's Environment Variables and add `WHATNOT_API_TOKEN` for Production with the token as the value. Redeploy.
-5. In Resale Studio open the Whatnot page and tap **Test connection**. The result and time are saved and shown on the card.
-6. Leave `WHATNOT_LIVE_SYNC` unset. Nothing in the app needs it.
+## Other marketplaces
 
-Never paste the token into a chat, an email, the app or the code. If it leaks, open it in Whatnot's developer dashboard and regenerate or delete it. The old one stops working at once.
+Everything is by hand or by file: listing drafts, approval, "Take these down now" and "Listings to update" to-dos, sales and inventory spreadsheets (see [06](06-data-import-export.md)). Nothing is posted, changed or removed on any marketplace by Resale Studio except the approved Whatnot API batches above.
 
-### The Whatnot listing file (CSV)
+## What Resale Studio never does
 
-Made on the Whatnot page, for your inventory or for one show's lineup.
-
-What was verified: the column names and the allowed values for Type, Hazmat, Category, Sub Category and Shipping Profile match Whatnot's own bulk-import template for the United States, read from the template file on 2026-12-15 (linked from https://help.whatnot.com/hc/en-us/articles/7440530071821).
-
-Columns, in order: `Category, Sub Category, Title, Description, Quantity, Type, Price, Shipping Profile, Offerable, Hazmat, Condition, Cost Per Item, SKU, Image URL 1` to `Image URL 8`.
-
-| How the app fills it | Detail |
-|---|---|
-| One-of-a-kind items | One row each. SKU is the item number. Quantity 1. |
-| Identical items ("Combine") | One row per product, size, color and condition, with a quantity. The template has no size or color columns, so each size and color is its own row. |
-| Price | Auction: the show's starting bid, else the default you type, else blank. Buy It Now: hoped-for price, else listing price, else the product's suggested price, else your default, else blank. A blank price is reported. It is never invented. |
-| Cost Per Item | Always blank. Your costs stay private. |
-| Image URL columns | Always blank. Your photos are private, and Whatnot needs public links. Add photos on Whatnot. |
-| Show files | Titles start with the label number (`#12 ...`) so Whatnot's report can be matched back to the item |
-| Condition | Filled for fashion categories (women's, men's, kids, bags and accessories, jewelry, sneakers). Elsewhere left blank with a warning. |
-
-Per Whatnot's help article (as recorded in the builder's notes): imports are done on whatnot.com on a computer, inventory imports arrive as drafts, a show import creates temporary listings, each listing needs an image before publishing, and **uploading the same file twice creates duplicates on Whatnot**.
-
-If Whatnot changes its template, upload the new template on the Whatnot page. The app follows its columns and stops calling the file "officially verified".
-
-Not documented by Whatnot, as far as the research found: maximum rows per file, title and description length limits, whether auction prices must be whole dollars. Only the US template was read.
-
-**First real use:** upload a file with two or three items to Whatnot first. Check how they arrive before uploading a full show.
-
-### Whatnot sales report import
-
-On the Whatnot page (owner or partner with money access).
-
-1. Download the Financial report from Whatnot.
-2. Upload it. The app recognizes Whatnot's documented columns. You see a preview that changes nothing.
-3. Each row is matched to an item in this order: your manual match, item number in the SKU, product and size SKU (oldest on-shelf units first), then show label number when a show is chosen.
-4. Import. Sales are created with the **real fees from the file**. Rows that match nothing are left for you to match by hand.
-
-Rules: importing the same file again creates nothing. Only earnings rows are treated as sales. Refund, tip, shipping-charge and carrier-adjustment rows are skipped, so record refunds by hand on the sale.
-
-Caution: this was tested with files built from Whatnot's published column list, not with a real file. Signs of fee columns, date formats, and how shipping is reported are unconfirmed. On the first real file, check three or four sales by hand against Whatnot.
-
-### Payouts
-
-Whatnot's API has no payouts, and no official payout file layout was found. Record payouts by hand under More, Money, Payouts, or import any payout spreadsheet on the Whatnot page by choosing its date and amount columns. Recording a payout never adds to sales.
-
-### Live show reconciliation
-
-1. **Before:** build the lineup in Live Shows. Print show labels. Make the Whatnot listing file for the show, so titles carry the label numbers.
-2. **During:** record each winning price on the show screen. The sale is created right away with **estimated** fees, so the item cannot sell twice. A partner without money access can still run the show: the item is held and the owner records the sales afterwards with "Record sales taken during the show".
-3. **After:** end the show. Unsold items return to available inventory.
-4. **Reconcile:** on the show page use **Match with Whatnot's numbers** and upload the Financial report for the show's date.
-   - Sales you recorded get their real fees, shipping and order numbers. Nothing is counted twice. Running it twice changes nothing more.
-   - The sold price you entered is **never changed**. If Whatnot's price differs, the difference is listed for you to fix by hand.
-   - When Whatnot put several items in one order, the app moves them onto one order.
-5. **Close out:** pack the orders, check "How the show did", and mark the show finished. Until fees are real and costs are known, the show's profit says "Provisional" and lists why.
-
-Undoing a sale during a show puts the item, its order and its listings back, including listings on other places that were flagged for take-down (Tested: `tests/core.test.ts`, "undoing a sale puts the item, order and listings back").
+No scraping, no driving a browser session against Whatnot or any marketplace, no bots, nothing that hides commercial activity. Whatnot is reached only through its documented API with the owner's own token, and through files she downloads and uploads herself.

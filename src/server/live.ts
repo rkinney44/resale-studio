@@ -4,6 +4,7 @@
 import type { Tx } from "@/lib/db";
 import { classifyScan } from "@/lib/codes";
 import { UserError, cancelSale, estimateFees, recordSale, type ChannelFees } from "@/server/core";
+import { completenessOf, type Completeness } from "@/server/reports";
 
 export type ShowStatus = "planning" | "ready" | "live" | "ended" | "reconciled";
 export type Show = {
@@ -307,8 +308,8 @@ export async function markResult(tx: Tx, showId: string, showItemId: string, res
 }
 /**
  * Take back a sale tapped by mistake during the show. Only while its fees are still estimates and nothing has shipped.
- * The sale is canceled (never deleted), the item goes back on the shelf and the show line goes back to waiting.
- * core has no "cancel sale" yet, so this sets the status here; see docs/_notes/whatnot.md.
+ * The sale is undone through core.cancelSale (never deleted): the item, its order and its listings go back the way they
+ * were, and the show line goes back to waiting.
  */
 export async function undoSold(tx: Tx, showId: string, showItemId: string, o: { fin: boolean }) {
   const si = (await tx`select id, item_id, result from show_items where id = ${showItemId} and show_id = ${showId} for update`)[0];
@@ -379,6 +380,10 @@ export async function recordPendingSales(tx: Tx, showId: string, userId?: string
 export type ShowProfit = {
   sales: number; revenueCents: number; feesCents: number; shippingCostCents: number; costCents: number; profitCents: number;
   unknownCostSales: number; estimatedFeeSales: number; provisional: boolean; reasons: string[];
+  /** tips and shipping or carrier adjustments from Whatnot's report tied to this show's sales (not in the profit above) */
+  adjustmentsCents: number; adjustments: number;
+  /** the same completeness rule the reports use (reports.completenessOf): verified, estimated or incomplete, and why */
+  completeness: Completeness;
 };
 /** What the show actually made, straight from v_sale_profit. Provisional while any cost is unknown or any fee is still an estimate. */
 export async function showProfit(tx: Tx, showId: string): Promise<ShowProfit> {
@@ -387,11 +392,20 @@ export async function showProfit(tx: Tx, showId: string): Promise<ShowProfit> {
            coalesce(sum(shipping_cost_cents), 0)::bigint as shipping, coalesce(sum(cogs_cents), 0)::bigint as cogs, coalesce(sum(profit_cents), 0)::bigint as profit,
            count(*) filter (where not cogs_known)::int as unknown_cost, count(*) filter (where fees_estimated)::int as est_fees
     from v_sale_profit where show_id = ${showId}`)[0];
+  const x = (await tx`
+    select (select count(*)::int from sales s where s.show_id = ${showId} and s.item_id is null and s.status in ('completed','partially_refunded')) as unbound,
+           (select count(*)::int from sales s where s.show_id = ${showId} and s.cogs_status = 'estimated' and s.status in ('completed','partially_refunded')) as est_cost,
+           (select count(*)::int from finance_exceptions e join sales s on s.id = e.sale_id where s.show_id = ${showId} and e.status = 'open') as open_ex,
+           (select coalesce(sum(a.amount_cents),0)::bigint from sale_adjustments a join sales s on s.id = a.sale_id where s.show_id = ${showId}) as adj,
+           (select count(*)::int from sale_adjustments a join sales s on s.id = a.sale_id where s.show_id = ${showId}) as adj_n`)[0];
   const reasons: string[] = [];
   if (r.unknown_cost) reasons.push(`${r.unknown_cost} ${r.unknown_cost === 1 ? "item has" : "items have"} no cost yet, so ${r.unknown_cost === 1 ? "its" : "their"} profit isn't counted.`);
   if (r.est_fees) reasons.push(`Fees on ${r.est_fees} ${r.est_fees === 1 ? "sale are" : "sales are"} still estimates until Whatnot's report is imported.`);
+  if (x.open_ex) reasons.push(`${x.open_ex} ${x.open_ex === 1 ? "item from Whatnot's report is" : "items from Whatnot's report are"} waiting in Needs review.`);
+  const completeness = completenessOf({ unknownCostSales: r.unknown_cost, unboundSales: x.unbound, estimatedCostSales: x.est_cost, estimatedFeeSales: r.est_fees, openExceptions: x.open_ex });
   return { sales: r.sales, revenueCents: Number(r.revenue), feesCents: Number(r.fees), shippingCostCents: Number(r.shipping), costCents: Number(r.cogs), profitCents: Number(r.profit),
-    unknownCostSales: r.unknown_cost, estimatedFeeSales: r.est_fees, provisional: reasons.length > 0, reasons };
+    unknownCostSales: r.unknown_cost, estimatedFeeSales: r.est_fees, provisional: reasons.length > 0 || completeness.status !== "verified", reasons,
+    adjustmentsCents: Number(x.adj), adjustments: x.adj_n, completeness };
 }
 /** Orders from this show that still need packing. Not financial. */
 export async function packingCount(tx: Tx, showId: string): Promise<number> {

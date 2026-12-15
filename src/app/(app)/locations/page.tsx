@@ -4,6 +4,7 @@ import { ClipboardCheck, Plus, Printer } from "lucide-react";
 import { requireUser, can } from "@/lib/auth";
 import { fileUrls } from "@/lib/storage";
 import { cn } from "@/lib/cn";
+import { fmtDay } from "@/lib/time";
 import { Badge, Card, EmptyState, LinkButton, Notice, PageHeader, Progress, Row, SectionTitle, Stat, Thumb, buttonClass } from "@/components/ui";
 import { LIST_TITLES, buildMap, fullness, isListKey, listFloorItems, recentAudits, storageOverview, type FloorItem, type Loc } from "@/server/locations";
 
@@ -173,7 +174,7 @@ export default async function LocationsPage({ searchParams }: { searchParams: Pr
               <div className="space-y-2">{audits.map((a) => (
                 <Row key={a.id} href={a.code ? `/locations/${encodeURIComponent(a.code)}` : undefined}>
                   <div className="min-w-0 flex-1"><div className="font-medium">{a.code ?? "Removed spot"}</div>
-                    <div className="text-sm text-charcoal-soft">{a.finished_at?.toLocaleDateString("en-US", { month: "short", day: "numeric" })} · found {a.found} of {a.expected}</div></div>
+                    <div className="text-sm text-charcoal-soft">{fmtDay(a.finished_at)} · found {a.found} of {a.expected}</div></div>
                   {(a.missing ?? 0) > 0 ? <Badge tone="rose">{a.missing} not found</Badge> : <Badge tone="sage">All there</Badge>}
                   {(a.unexpected ?? 0) > 0 && <Badge tone="amber">{a.unexpected} extra</Badge>}
                 </Row>

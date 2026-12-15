@@ -87,14 +87,18 @@ export default async function ShowPage({ params }: { params: Promise<{ id: strin
       </div>
       {p && p.sales > 0 && (
         <Card className="mt-4">
-          <CardTitle>How the show did</CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>How the show did</CardTitle>
+            <Badge tone={p.completeness.status === "verified" ? "sage" : p.completeness.status === "estimated" ? "amber" : "rose"}>{p.completeness.status === "verified" ? "Complete" : p.completeness.status === "estimated" ? "Uses estimates" : "Incomplete"}</Badge>
+          </div>
           <dl className="mt-2 divide-y divide-taupe-soft/60">
             {([["Sales", p.revenueCents, ""], ["Whatnot and payment fees", -p.feesCents, p.estimatedFeeSales ? "includes estimates" : "from Whatnot's report"], ["Shipping you paid", -p.shippingCostCents, ""], ["What the items cost you", -p.costCents, p.unknownCostSales ? `${p.unknownCostSales} unknown, not counted` : ""]] as const).map(([label, cents, note]) => (
               <div key={label} className="flex items-baseline justify-between gap-3 py-2"><dt>{label}{note && <span className="ml-2 text-sm text-taupe-deep">({note})</span>}</dt><dd className="tabular-nums">{fmtCents(cents)}</dd></div>
             ))}
             <div className="flex items-baseline justify-between gap-3 py-2 font-medium"><dt>{p.provisional ? "Profit so far" : "Profit"}</dt><dd className="tabular-nums">{fmtCents(p.profitCents)}</dd></div>
           </dl>
-          {p.provisional && <Notice tone="amber" title="This number is provisional"><ul className="list-disc pl-5">{p.reasons.map((r) => <li key={r}>{r}</li>)}</ul></Notice>}
+          {p.adjustments > 0 && <p className="mt-2 text-sm text-charcoal-soft">Plus {p.adjustments} {p.adjustments === 1 ? "tip or shipping adjustment" : "tips and shipping adjustments"} from Whatnot&apos;s report on these sales: {fmtCents(p.adjustmentsCents)}. They count in your reports; they aren&apos;t in the profit line above.</p>}
+          {p.provisional && <Notice tone="amber" title="This number is provisional"><ul className="list-disc pl-5">{[...new Set([...p.reasons, ...p.completeness.reasons])].map((r) => <li key={r}>{r}</li>)}</ul></Notice>}
         </Card>
       )}
       {!fin && <Notice tone="blush">Sales totals and profit are visible to people with access to money.</Notice>}
@@ -110,7 +114,7 @@ export default async function ShowPage({ params }: { params: Promise<{ id: strin
             )}
             {fin && isWhatnot && (
               <li><Card><CardTitle>Match with Whatnot&apos;s numbers</CardTitle>
-                <p className="mb-3 mt-1 text-charcoal-soft">Upload Whatnot&apos;s Financial report for the show&apos;s date. Sales you recorded during the show get their real fees and order numbers; nothing is counted twice. Whatnot says the report can lag by up to a day.</p>
+                <p className="mb-3 mt-1 text-charcoal-soft">Upload Whatnot&apos;s Financial report for the show&apos;s date. Sales you recorded during the show get their real fees and order numbers; nothing is counted twice. Refunds, tips and shipping lines in the report are recorded too, and anything that can&apos;t be placed goes to Needs review on the Whatnot page.</p>
                 <SalesImport fixedShowId={id} shows={[]} fields={SALES_FIELDS.map((f) => ({ key: f.key, label: f.label, required: !!f.required }))} /></Card></li>
             )}
             <li><Card><CardTitle>Pack the orders</CardTitle>

@@ -3,24 +3,28 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Button, Card, CardTitle, Field, Input, Money, Notice } from "@/components/ui";
 import { fmtCents } from "@/lib/money";
+import { fmtDate } from "@/lib/time";
 import type { Comp, PriceSuggestion } from "@/server/listings";
-import { addCompAction, deleteCompAction, saveDraftAction, type DraftForm } from "../actions";
+import { addCompAction, deleteCompAction } from "../actions";
+import { USE_PRICE_EVENT, type UsePrice } from "./editor";
 
 const dollars = (c: number) => (c / 100).toFixed(2);
 
 /** Price ideas (only from her comps, own sales and rules), and the list of sold examples she has entered. */
-export function PricingPanel({ listingId, current, suggestion, comps, productId, itemId, canWrite, canUse }: {
-  listingId: string; current: Omit<DraftForm, "priceBasis">; suggestion: PriceSuggestion; comps: Comp[]; productId: string | null; itemId: string | null; canWrite: boolean; canUse: boolean;
+export function PricingPanel({ listingId, suggestion, comps, productId, itemId, canWrite, canUse }: {
+  listingId: string; suggestion: PriceSuggestion; comps: Comp[]; productId: string | null; itemId: string | null; canWrite: boolean; canUse: boolean;
 }) {
   const router = useRouter();
   const [pending, start] = useTransition();
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [c, setC] = useState({ source: "", price: "", soldOn: "", url: "" });
-  const use = (price: number | null, min: number | null, basis: "comps" | "owner_rule") => start(async () => {
-    const r = await saveDraftAction(listingId, { ...current, price: price != null ? dollars(price) : current.price, minPrice: min != null ? dollars(min) : current.minPrice, priceBasis: basis });
-    if (!r.ok) { setMsg({ ok: false, text: r.error }); return; }
-    window.location.reload();
-  });
+  // The editor on this page owns the text she is typing. Hand it the price instead of saving from here, so whatever
+  // she has typed and not saved yet is kept, and saved together with the price.
+  const use = (price: number | null, min: number | null, basis: "comps" | "owner_rule") => {
+    const detail: UsePrice = { price: price != null ? dollars(price) : null, minPrice: min != null ? dollars(min) : null, basis };
+    window.dispatchEvent(new CustomEvent(USE_PRICE_EVENT, { detail }));
+    setMsg({ ok: true, text: "Price put into the listing and saved, along with anything you were typing." });
+  };
   const s = suggestion;
   return (
     <Card className="space-y-4">
@@ -53,7 +57,7 @@ export function PricingPanel({ listingId, current, suggestion, comps, productId,
           )}
         </div>
       )}
-      {canUse && (s.comps || s.rule) && <p className="text-xs text-taupe-deep">Using a suggestion saves it to the listing straight away. Save any text you&apos;re in the middle of editing first.</p>}
+      {canUse && (s.comps || s.rule) && <p className="text-xs text-taupe-deep">Using a suggestion saves it to the listing straight away, together with any text you&apos;re in the middle of editing.</p>}
       {msg && <p role={msg.ok ? "status" : "alert"} className={`rounded-2xl px-4 py-2 text-sm ${msg.ok ? "bg-sage-soft text-sage-deep" : "bg-rose-soft text-rose"}`}>{msg.text}</p>}
 
       <div>
@@ -64,7 +68,7 @@ export function PricingPanel({ listingId, current, suggestion, comps, productId,
             {comps.map((x) => (
               <li key={x.id} className="flex items-center gap-2 rounded-xl bg-ivory-deep px-3 py-2 text-sm">
                 <Money cents={x.sold_price_cents} className="font-medium" />
-                <span className="min-w-0 flex-1 truncate">{x.source}{x.sold_on ? ` · ${x.sold_on}` : ""}{x.url && /^https?:\/\//i.test(x.url) ? <> · <a className="underline" href={x.url} target="_blank" rel="noreferrer noopener">link</a></> : null}</span>
+                <span className="min-w-0 flex-1 truncate">{x.source}{x.sold_on ? ` · ${fmtDate(x.sold_on)}` : ""}{x.url && /^https?:\/\//i.test(x.url) ? <> · <a className="underline" href={x.url} target="_blank" rel="noreferrer noopener">link</a></> : null}</span>
                 {canWrite && <button type="button" className="shrink-0 underline" disabled={pending} aria-label={`Remove the ${fmtCents(x.sold_price_cents)} example`}
                   onClick={() => start(async () => { const r = await deleteCompAction(listingId, x.id); if (!r.ok) setMsg({ ok: false, text: r.error }); else router.refresh(); })}>Remove</button>}
               </li>

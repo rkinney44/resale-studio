@@ -227,7 +227,8 @@ describe("acceptance: reports agree with the one definition of profit", () => {
     const now = new Date(2026, 2, 15, 9);
     expect(acc.resolvePeriod({}, now)).toMatchObject({ kind: "month", from: "2026-03-01", to: "2026-03-15" });
     const c = acc.resolvePeriod({ period: "custom", from: "2026-01-01", to: "2026-01-31" }, now);
-    expect(c.kind).toBe("custom"); expect(c.period.from).toEqual(new Date(2026, 0, 1)); expect(c.period.to).toEqual(new Date(2026, 1, 1));
+    // custom dates are whole days in the business time zone (Central by default), wherever the server runs
+    expect(c.kind).toBe("custom"); expect(c.period.from).toEqual(new Date("2026-01-01T06:00:00Z")); expect(c.period.to).toEqual(new Date("2026-02-01T06:00:00Z"));
     expect(acc.resolvePeriod({ period: "custom", from: "2026-02-01", to: "2026-01-01" }, now).kind).toBe("month"); // backwards dates fall back
     expect(acc.resolvePeriod({ period: "all" }, now).label).toBe("All time");
   });
@@ -244,11 +245,11 @@ describe("sales screens", () => {
       expect((await acc.listSales(tx, { channelId: "none" })).length).toBe(1);
       expect((await acc.listSales(tx, { from: "2026-04-01", to: "2026-04-30" })).length).toBe(1);
       expect((await acc.listSales(tx, { q: "free people" })).length).toBe(2);
-      expect((await acc.listSales(tx, { q: unknown.item_code })).map((s) => s.sale_id)).toEqual([unknown.sale_id]);
+      expect((await acc.listSales(tx, { q: unknown.item_code! })).map((s) => s.sale_id)).toEqual([unknown.sale_id]);
       const one = (await acc.getSale(tx, all.find((s) => s.status === "partially_refunded")!.sale_id))!;
       expect(one.refunds.length).toBe(1);
       expect(Number(one.sale.profit_cents)).toBe(5000 - (488 + 207 - 88) - 550 - 2500);
-      const look = await acc.saleItemLookup(tx, unknown.item_code);
+      const look = await acc.saleItemLookup(tx, unknown.item_code!);
       expect(look.blocked).toMatch(/already sold/i);
       const free = (await tx`select item_code from items where status = 'in_stock' and quick_name = 'mystery scarf'`)[0].item_code as string;
       expect(await acc.saleItemLookup(tx, free.replace("ITM-", "").replace(/^0+/, ""))).toMatchObject({ item_code: free, cost_cents: null, cost_status: "unknown", blocked: null });
@@ -260,6 +261,17 @@ describe("sales screens", () => {
 describe("acceptance: exports and the audit trail", () => {
   it("an accountant can read every export; an inventory assistant gets nothing", async () => {
     const today = new Date(2026, 3, 10);
+    // the newer files need something in them: a fee adjustment, a write-off, sales tax sent in and a review item, all dated
+    // in 2025 so the hand-checked March 2026 figures elsewhere in this file are untouched
+    await t.asUser(owner, async (tx) => {
+      await core.recordAdjustment(tx, { kind: "fee_adjustment", amountCents: -1, channelId: ebay, happenedAt: new Date(2025, 0, 15, 12), externalRef: "ADJ-EXPORT", note: "export test" });
+      const [junk] = await core.createItems(tx, { count: 1, quickName: "stained tee" });
+      await core.setItemCost(tx, junk.id, 300, "verified", owner);
+      await core.writeOffItem(tx, junk.id, "disposed", { date: "2025-01-20", note: "stained", userId: owner });
+      await acc.createTaxRemittance(tx, { paidOn: "2025-01-31", amountCents: 100, periodNote: "test" }, owner);
+      const ex = await core.raiseException(tx, { source: "manual", kind: "other", summary: "export test row", dedupeKey: "export-test" });
+      await acc.dismissException(tx, ex, "only here so the export has a row", owner);
+    });
     for (const name of acc.EXPORT_NAMES) {
       const d = await t.asUser(accountant, (tx) => acc.exportDataset(tx, name, today));
       expect(d.rows.length, name).toBeGreaterThan(0);

@@ -52,7 +52,13 @@ export function BankImport({ accounts }: { accounts: string[] }) {
           <div><dt className="text-xs uppercase tracking-wide text-taupe-deep">Already had</dt><dd className="font-display text-3xl tabular-nums">{result.duplicates}</dd></div>
           <div><dt className="text-xs uppercase tracking-wide text-taupe-deep">Couldn&apos;t read</dt><dd className="font-display text-3xl tabular-nums">{result.failed}</dd></div>
         </dl>
-        <p className="mt-3 text-sm text-charcoal-soft">{result.imported === 0 && result.duplicates > 0 ? "Everything in this file was already imported, so nothing was added twice." : `${result.total} lines in the file.`}</p>
+        {result.probableDuplicates > 0 && (
+          <div className="mt-3"><Notice tone="amber" title={`${result.probableDuplicates} ${result.probableDuplicates === 1 ? "line looks" : "lines look"} like a repeat`}>
+            Same account, date, amount and description as a line you already have, but the bank gave {result.probableDuplicates === 1 ? "it" : "them"} a different id this time. {result.probableDuplicates === 1 ? "It was" : "They were"} not added and not thrown away.{" "}
+            <Link href="/money/exceptions?source=bank_import" className="font-medium underline">Decide in the review list</Link>
+          </Notice></div>
+        )}
+        <p className="mt-3 text-sm text-charcoal-soft">{result.imported === 0 && result.duplicates > 0 && result.probableDuplicates === 0 ? "Everything in this file was already imported, so nothing was added twice." : `${result.total} lines in the file.`}</p>
         {result.errors.length > 0 && (
           <div className="mt-3"><Notice tone="amber" title="Lines that were skipped">
             <ul className="list-disc pl-5">{result.errors.map((e) => <li key={e.line}>Line {e.line}: {e.error}</li>)}</ul>

@@ -62,14 +62,29 @@ async function main() {
                (${items[10].id}, ${ch.ebay}, 'active', 'Lulus Wrap Midi Dress Sage M NWT', 3800, ${owner}, now(), now()),
                (${items[11].id}, null, 'draft', 'Lulus Wrap Midi Dress Sage M', 3800, null, null, null)`;
     await tx`update items set status = 'listed', listed_at = now() where id = ${items[10].id}`;
+    // one listing for three identical units (items 46 to 48, all L Sage): selling one raises "lower the quantity" on Listings to Update
+    const qty = [items[45], items[46], items[47]];
+    const qtyListing = (await tx`insert into listings(product_id, variant_id, channel_id, status, quantity, title, price_cents, approved_by, approved_at, published_at)
+      select i.product_id, i.variant_id, ${ch.ebay}, 'active', 3, 'Lulus Wrap Midi Dress Sage L NWT (3 available)', 3800, ${owner}, now(), now() from items i where i.id = ${qty[0].id} returning id`)[0].id as string;
+    await tx`insert into listing_items (listing_id, item_id) select ${qtyListing}, unnest(${qty.map((q) => q.id)}::uuid[])`;
+    await tx`update items set status = 'listed', listed_at = now() where id in ${tx(qty.map((q) => q.id))}`;
     const show = (await tx`insert into shows(channel_id, title, scheduled_at) values (${ch.whatnot}, 'Friday Night Dresses', now() + interval '3 days') returning id`)[0].id;
     for (let i = 20; i < 26; i++) await tx`insert into show_items(show_id, item_id, position, lot_number, start_bid_cents) values (${show}, ${items[i].id}, ${i - 19}, ${i - 19}, 500)`;
     await tx`insert into expenses(spent_on, category, amount_cents, vendor) values (current_date - 12, 'packaging', 4599, 'Uline'), (current_date - 3, 'software', 1900, 'Label app')`;
     await tx`insert into payouts(channel_id, paid_on, amount_cents, external_ref) values (${ch.whatnot}, current_date - 5, 11000, 'PO-1')`;
     await tx`insert into owner_equity(happened_on, kind, amount_cents, note) values (current_date - 60, 'contribution', 150000, 'Getting started')`;
     await tx`insert into supplies(name, on_hand, low_at) values ('Poly mailers 10x13', 12, 25), ('4x6 shipping labels', 300, 100)`;
-    console.log(JSON.stringify({ show, lot, dress, firstItem: items[0].item_code, awaiting: (await tx`select id from orders where external_order_id = 'WN-104'`)[0].id,
-      sale: s7.saleId, listing: (await tx`select id from listings where status = 'draft' limit 1`)[0].id }));
+    // the ids every e2e script reads (e2e/lib.mjs seedIds), so no script hard-codes one
+    const ids = {
+      show, lot, dress, bag, firstItem: items[0].item_code, lastItem: items[items.length - 1].item_code, itemCount: items.length,
+      awaiting: (await tx`select id from orders where external_order_id = 'WN-104'`)[0].id as string,
+      sale: s7.saleId, listing: (await tx`select id from listings where status = 'draft' limit 1`)[0].id as string,
+      activeListing: (await tx`select id from listings where status = 'active' limit 1`)[0].id as string,
+      shelvedItem: items[0].item_code, freeItem: items[30].item_code, firstBin: bins[0].code,
+      qtyListing, qtyItem: qty[0].item_code, holdItem: items[33].item_code, refundItem: items[36].item_code, writeOffItem: items[39].item_code,
+    };
+    fs.writeFileSync(new URL("./.seed.json", import.meta.url), JSON.stringify(ids, null, 2) + "\n");
+    console.log(JSON.stringify(ids));
   });
   process.exit(0);
 }

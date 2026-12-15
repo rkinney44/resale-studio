@@ -4,6 +4,7 @@ import * as Icons from "lucide-react";
 import { requireUser, signOut } from "@/lib/auth";
 import { MODES, MORE } from "@/lib/nav";
 import { Button, PageHeader } from "@/components/ui";
+import { needsReviewCount } from "@/server/whatnot";
 
 export const metadata = { title: "More" };
 
@@ -13,6 +14,14 @@ export default async function MorePage() {
   const items = MORE.filter((i) => (!i.fin || ctx.canFin) && (!i.admin || ctx.isAdmin));
   const groups = [...new Set(items.map((i) => i.group))];
   const modes = MODES.filter((m) => m.roles.includes(ctx.profile.role));
+  // "waiting for you" counts on two entries: Whatnot rows to review (owner and partners) and the money review list (financial access)
+  const counts: Record<string, number> = {};
+  try {
+    await ctx.db(async (tx) => {
+      if (ctx.isAdmin) counts["/whatnot"] = await needsReviewCount(tx, { fin: ctx.canFin });
+      if (ctx.canFin) counts["/money/exceptions"] = (await tx`select count(*)::int as n from finance_exceptions where status = 'open'`)[0].n as number;
+    });
+  } catch (e) { console.error("more: counts skipped", e); }
   return (
     <div>
       <PageHeader title="More" subtitle={`Signed in as ${ctx.profile.display_name || ctx.profile.email}`} />
@@ -33,7 +42,8 @@ export default async function MorePage() {
               return (
                 <Link key={i.href} href={i.href} className="rounded-[var(--radius-card)] border border-taupe-soft/70 bg-paper p-4 shadow-[var(--shadow-soft)] transition hover:border-taupe active:scale-[0.99]">
                   <Icon className="h-6 w-6 text-sage-deep" strokeWidth={1.75} />
-                  <div className="mt-2 font-medium">{i.label}</div>
+                  <div className="mt-2 flex items-center gap-2 font-medium">{i.label}
+                    {!!counts[i.href] && <span className="rounded-full bg-amber-soft px-2 text-xs font-semibold text-charcoal" aria-label={`${counts[i.href]} waiting for review`}>{counts[i.href]}</span>}</div>
                   {i.blurb && <div className="text-sm text-charcoal-soft">{i.blurb}</div>}
                 </Link>
               );

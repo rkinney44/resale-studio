@@ -9,8 +9,8 @@ For Rob. What was tested, how, and what still needs a real account or device.
 | Automated tests (`npm test`) | 291 tests in 17 files, all passing, run 2026-12-15 against local Postgres 16 with every migration applied |
 | Typecheck (`npm run typecheck`) | Clean |
 | Production build (`npm run build`) | Succeeds, 95 routes |
-| Browser crawl (`node e2e/crawl.mjs`) | 85 screens (64 fixed addresses, 21 with data in the address) load with no crash, console error or sideways overflow at iPhone 14, iPad landscape and 1280 px desktop sizes, in headless Chromium against a production build on a seeded local database |
-| Browser walkthroughs (`e2e/flow1.mjs`, `e2e/flow2.mjs`) | Five flows passed. Listed below. |
+| Browser crawl (`node e2e/crawl.mjs`) | 111 addresses (74 fixed, 37 with seeded data) load with no crash, console error or sideways overflow at iPhone 14, iPad landscape and 1280 px desktop sizes, in headless Chromium against a production build on a seeded local database (wave 2 integration, 2026-12-15) |
+| Browser walkthroughs (`e2e/flow1.mjs`, `flow2.mjs`, `flow3.mjs`) | All steps passed (wave 2 integration). Listed below. |
 | Real iPhone or iPad, Safari, camera, printers, scanners | Not run |
 | Supabase sign-in, Supabase storage, Vercel, Whatnot API, AI | Not run |
 
@@ -58,21 +58,19 @@ Needs PostgreSQL 16 programs at `/usr/lib/postgresql/16/bin` and `psql`.
 
 All in headless Chromium (Playwright) with device emulation. Not a real phone.
 
-**Crawl.** `node e2e/crawl.mjs <base url> <mobile | ipad | desktop> <paths file>` signs in and opens every address in `e2e/static-paths.txt` (64) and `e2e/dynamic-paths.txt` (21). It fails a page on a non-200 status, crash text, a browser console error, or more than 4 px of sideways overflow. It proves each screen loads. It does not press buttons.
+**Crawl.** `node e2e/crawl.mjs <base url> <mobile | ipad | desktop> <paths file>` signs in and opens every address in `e2e/static-paths.txt` (every page of the last build with no `[id]` in it, written by `node e2e/gen-static-paths.mjs`) and `e2e/dynamic-paths.txt` (pages with seeded ids, written as `{name}` and filled from `e2e/.seed.json`). It fails a page on a non-200 status, crash text, a browser console error, or more than 4 px of sideways overflow. It proves each screen loads. It does not press buttons.
 
-**Walkthroughs in the real screens:**
+**Walkthroughs in the real screens** (`e2e/flow1.mjs`, `flow2.mjs`, `flow3.mjs`; each prints PASS or FAIL per step):
 
-| # | Flow | What was observed |
-|---|---|---|
-| 1 | Batch of 100 on Add Item | 100 items created from one screen, about 4 seconds scripted. Their labels downloaded as a 100 page PDF with pages of 62.0 x 29.0 mm. |
-| 2 | Scan, Put away | Item code then bin code entered in the scan box. The item page then showed that bin. |
-| 3 | Photo upload | A 5.1 MB photo chosen on the item's photo screen was stored byte for byte (sha256 match). It went through the large-upload path to local storage. |
-| 4 | Record a sale | Sale recorded with its profit breakdown. A second sale of the same item was refused. |
-| 5 | Pack an order | Packed was disabled. A wrong item was rejected with a warning. After the right item, Packed was enabled and the order showed packed. |
+| Script | What it does |
+|---|---|
+| flow1 | Guided floor flow on Add Item: new number, skip photo, a recent product, "The label is on it", scan a bin, done. A batch of 100. Its labels through a tracked print run: open the file, PDF is 100 pages of 62.0 x 29.0 mm, "They printed fine" marks them printed. |
+| flow2 | Scan, Put away; a 3 MB photo; record a sale; a second sale refused; pack an order (wrong item refused, right item enables Packed). |
+| flow3 | First run on an empty studio lands on /welcome; an inventory assistant lands on Get Organized and can't open Money; a hold blocks a sale and "Sell it anyway" with a reason works and is in the change history; a fee correction with a reason is in the change history; a full refund with the item returned, then the inspection puts it back in stock; a write-off; a quantity to-do on Listings to Update; a receipt added offline waits in the shell's status chip and uploads when back online; a full backup with part 1 downloaded and opened as a zip. |
 
-Codes were typed into the scan box by the script. No camera or scanner was involved.
+Codes are typed into the scan box by the script. No camera, scanner or printer is involved.
 
-To rerun the browser scripts: build and start the app locally with local sign-in (`.env.local` as in the README), seed with `npx tsx e2e/seed.ts`, then run the scripts. Notes: the flow scripts expect the app at `http://localhost:3111`. `e2e/dynamic-paths.txt` and `e2e/flow1.mjs` contain record ids from one particular seed run, and `flow2.mjs` expects a large photo at `/tmp/big.jpg`. After reseeding, update those ids.
+To rerun: build (`rm -rf .next && npx next build`), run `e2e/reseed.sh` (a fresh seeded `resale_dev` with an owner and an inventory assistant, and an empty `resale_empty`), start `PORT=3111 npx next start` and, for flow3's first step, `DATABASE_URL=postgres://postgres@127.0.0.1:54329/resale_empty LOCAL_STORAGE_DIR=/tmp/resale-storage-empty PORT=3112 npx next start`. Then `node e2e/flow1.mjs`, `node e2e/flow2.mjs` (needs a large photo at `/tmp/big.jpg`), `E2E_EMPTY_BASE=http://localhost:3112 node e2e/flow3.mjs`, and `node e2e/w2-shots.mjs` for phone screenshots in /tmp/shots. The seed is not repeatable on the same database; reseed before each full run. `e2e/mobile-scan.mjs` and `e2e/mobile-queue.mjs` run the client code in their own small harness (see their headers), not against the app server.
 
 **Not verified in a browser:** every other form and button beyond those five flows. They are covered by the server-level tests only.
 

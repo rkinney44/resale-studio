@@ -1,10 +1,11 @@
+import Link from "next/link";
 import { can, requireFin } from "@/lib/auth";
 import { Badge, Card, CardTitle, EmptyState, Field, Input, Money, Notice, PageHeader, SectionTitle, Select } from "@/components/ui";
-import { channelOptions, dollars, listPayouts } from "@/server/accounting";
+import { channelOptions, dollars, listPayoutsPage } from "@/server/accounting";
 import { receivables } from "@/server/reports";
 import { savePayoutAction } from "../actions";
 import { ActionForm, Submit } from "../_ui/action-form";
-import { Line, MoneyNav } from "../_ui/bits";
+import { Line, MoneyNav, Pager } from "../_ui/bits";
 import { fmtDay, today } from "../_ui/format";
 
 export const metadata = { title: "Payouts" };
@@ -26,9 +27,12 @@ function Fields({ p, channels }: { p?: P; channels: { id: string; name: string }
   );
 }
 
-export default async function PayoutsPage() {
+export default async function PayoutsPage({ searchParams }: { searchParams?: Promise<{ where?: string; q?: string; page?: string }> } = {}) {
   const ctx = await requireFin();
-  const { rows, channels, owed } = await ctx.db(async (tx) => ({ rows: await listPayouts(tx), channels: await channelOptions(tx), owed: await receivables(tx) }));
+  const sp = (await searchParams) ?? {};
+  const { list, channels, owed } = await ctx.db(async (tx) => ({ list: await listPayoutsPage(tx, { channelId: sp.where || null, q: sp.q, page: sp.page }), channels: await channelOptions(tx), owed: await receivables(tx) }));
+  const rows = list.rows;
+  const filtered = !!(sp.where || sp.q);
   const write = can(ctx, "finance");
   const ch = channels.map((c) => ({ id: c.id, name: c.name }));
   return (
@@ -43,10 +47,16 @@ export default async function PayoutsPage() {
       {owed.length > 0 && (
         <Card className="mt-4"><CardTitle>Still owed to me (estimate)</CardTitle>
           {owed.map((r) => <Line key={r.channel_id ?? "x"} label={r.name ?? "Marketplace"}>{Number(r.outstanding) < 0 ? "-" : ""}<Money cents={Math.abs(Number(r.outstanding))} /></Line>)}
-          <p className="mt-1 text-xs text-taupe-deep">Sales less fees and shipping, minus the payouts below.</p></Card>
+          <p className="mt-1 text-xs text-taupe-deep">Sales less fees and shipping, with tips and adjustments, minus the payouts below. All time. <Link className="underline" href="/money">See it by period</Link></p></Card>
       )}
       <SectionTitle>Payouts recorded</SectionTitle>
-      {rows.length === 0 ? <EmptyState title="No payouts yet" body="When a marketplace deposit lands in your bank, add it here so you can see what's still owed to you." /> : (
+      <form method="get" role="search" className="mb-3 flex flex-wrap items-end gap-2 rounded-[var(--radius-card)] border border-taupe-soft/70 bg-paper p-3">
+        <label className="min-w-40 flex-1 text-sm">From<Select name="where" defaultValue={sp.where ?? ""} className="mt-1"><option value="">Any marketplace</option>{channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}<option value="none">Not recorded</option></Select></label>
+        <label className="min-w-40 flex-1 text-sm">Search<Input name="q" defaultValue={sp.q ?? ""} placeholder="Reference or note" className="mt-1" /></label>
+        <button type="submit" className="h-12 rounded-full bg-charcoal px-5 font-medium text-ivory">Show</button>{filtered && <Link href="/money/payouts" className="flex h-12 items-center px-2 text-sm underline">Clear</Link>}
+      </form>
+      {list.total > 0 && <p className="mb-2 text-sm text-charcoal-soft">{list.total.toLocaleString("en-US")} {list.total === 1 ? "payout" : "payouts"}{filtered ? " match" : ""}, <Money cents={list.totalCents} /> in total.</p>}
+      {rows.length === 0 ? filtered ? <EmptyState title="No payouts match" body="Try a different marketplace or clear the filters." /> : <EmptyState title="No payouts yet" body="When a marketplace deposit lands in your bank, add it here so you can see what's still owed to you." /> : (
         <ul className="space-y-2">{rows.map((p) => (
           <li key={p.id} className="rounded-2xl border border-taupe-soft/70 bg-paper p-3">
             <div className="flex items-baseline justify-between gap-3"><span className="font-medium">{p.channel_name ?? "Payout"}</span><Money cents={p.amount_cents} className="font-medium" /></div>
@@ -59,6 +69,7 @@ export default async function PayoutsPage() {
             )}
           </li>))}</ul>
       )}
+      <Pager base="/money/payouts" page={list.page} pages={list.pages} total={list.total} pageSize={list.pageSize} noun="payout" params={{ where: sp.where, q: sp.q }} />
     </div>
   );
 }
