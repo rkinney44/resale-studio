@@ -50,6 +50,12 @@ function main() {
     else if (/already/i.test(text)) console.log("predeploy: an owner already exists, nothing to do");
     else { console.error("predeploy: could not create the owner account (details withheld from logs). The site still deploys."); }
   }
+  // A second owner, added on purpose (for example a spouse who helps run the system). Same rules: no output kept.
+  const extra = (process.env.SECOND_OWNER_EMAIL || "").trim();
+  if (extra) {
+    const p = run("provision-owner.mjs", ["--email", extra, "--name", process.env.SECOND_OWNER_NAME || "", "--add-second-owner"], { DATABASE_URL }, { quiet: true });
+    console.log(p.status === 0 ? "predeploy: second owner account is in place" : "predeploy: could not create the second owner account (details withheld from logs). The site still deploys.");
+  }
   return 0;
 }
 
