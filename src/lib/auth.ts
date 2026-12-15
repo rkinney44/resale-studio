@@ -6,6 +6,7 @@ import { SignJWT, jwtVerify } from "jose";
 import { createServerClient } from "@supabase/ssr";
 import { env } from "./env";
 import { asService, asUser, type Tx } from "./db";
+import { setTz } from "./time";
 
 export type Role = "owner" | "partner" | "inventory_assistant" | "photographer" | "fulfillment_assistant" | "accountant";
 export type Profile = { user_id: string; email: string | null; display_name: string; role: Role; can_view_financials: boolean; active: boolean };
@@ -74,6 +75,7 @@ export const getCtx = cache(async (): Promise<Ctx | null> => {
   const profile = await db(async (tx) => {
     await tx`select app.bootstrap_owner(${user.email}, ${user.email?.split("@")[0] ?? ""})`;
     const rows = await tx<Profile[]>`select user_id, email, display_name, role, can_view_financials, active from profiles where user_id = ${user.id}`;
+    setTz((await tx`select app.tz() as tz`)[0]?.tz); // every date on this request follows the owner's time zone setting
     return rows[0] ?? null;
   });
   if (!profile || !profile.active) return null;

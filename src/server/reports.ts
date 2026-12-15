@@ -1,6 +1,7 @@
 // The one place profit is defined. Home, Money and exports all call these so the numbers always agree.
 // These are management reports, not audited statements.
 import type { Tx } from "@/lib/db";
+import { tz } from "@/lib/time";
 
 export type Period = { from: Date | string; to: Date | string }; // from inclusive, to exclusive
 
@@ -28,7 +29,7 @@ export async function summary(tx: Tx, p: Period): Promise<Summary> {
       count(*) filter (where cogs_known and cogs_status = 'estimated')::int as est_cost,
       count(*) filter (where fees_estimated)::int as est_fees
     from v_sale_profit where sold_at >= ${new Date(p.from)} and sold_at < ${new Date(p.to)}`)[0];
-  const e = (await tx`select coalesce(sum(amount_cents),0)::bigint as n from expenses where spent_on >= (${new Date(p.from)} at time zone ${BUSINESS_TZ})::date and spent_on < (${new Date(p.to)} at time zone ${BUSINESS_TZ})::date`)[0];
+  const e = (await tx`select coalesce(sum(amount_cents),0)::bigint as n from expenses where spent_on >= (${new Date(p.from)} at time zone ${tz()})::date and spent_on < (${new Date(p.to)} at time zone ${tz()})::date`)[0];
   const revenue = Number(s.revenue), cogs = Number(s.cogs), fees = Number(s.fees), ship = Number(s.ship), expenses = Number(e.n);
   const reasons: string[] = [];
   if (s.unknown_cost > 0) reasons.push(`${s.unknown_cost} sold ${s.unknown_cost === 1 ? "item has" : "items have"} no known cost yet, so profit is overstated`);
@@ -86,11 +87,11 @@ export async function inventorySnapshot(tx: Tx, withCosts = true): Promise<Inven
 export async function cashSummary(tx: Tx, p: Period) {
   const f = new Date(p.from), t = new Date(p.to);
   const q = (await tx`
-    select (select coalesce(sum(amount_cents),0) from payouts where paid_on >= (${f} at time zone ${BUSINESS_TZ})::date and paid_on < (${t} at time zone ${BUSINESS_TZ})::date)::bigint as payouts,
-           (select coalesce(sum(total_landed_cents),0) from purchase_lots where purchase_date >= (${f} at time zone ${BUSINESS_TZ})::date and purchase_date < (${t} at time zone ${BUSINESS_TZ})::date)::bigint as purchases,
-           (select count(*) from purchase_lots where purchase_date >= (${f} at time zone ${BUSINESS_TZ})::date and purchase_date < (${t} at time zone ${BUSINESS_TZ})::date and total_landed_cents is null)::int as purchases_unknown,
-           (select coalesce(sum(amount_cents),0) from expenses where spent_on >= (${f} at time zone ${BUSINESS_TZ})::date and spent_on < (${t} at time zone ${BUSINESS_TZ})::date)::bigint as expenses,
-           (select coalesce(sum(case kind when 'contribution' then amount_cents else -amount_cents end),0) from owner_equity where happened_on >= (${f} at time zone ${BUSINESS_TZ})::date and happened_on < (${t} at time zone ${BUSINESS_TZ})::date)::bigint as owner_net`)[0];
+    select (select coalesce(sum(amount_cents),0) from payouts where paid_on >= (${f} at time zone ${tz()})::date and paid_on < (${t} at time zone ${tz()})::date)::bigint as payouts,
+           (select coalesce(sum(total_landed_cents),0) from purchase_lots where purchase_date >= (${f} at time zone ${tz()})::date and purchase_date < (${t} at time zone ${tz()})::date)::bigint as purchases,
+           (select count(*) from purchase_lots where purchase_date >= (${f} at time zone ${tz()})::date and purchase_date < (${t} at time zone ${tz()})::date and total_landed_cents is null)::int as purchases_unknown,
+           (select coalesce(sum(amount_cents),0) from expenses where spent_on >= (${f} at time zone ${tz()})::date and spent_on < (${t} at time zone ${tz()})::date)::bigint as expenses,
+           (select coalesce(sum(case kind when 'contribution' then amount_cents else -amount_cents end),0) from owner_equity where happened_on >= (${f} at time zone ${tz()})::date and happened_on < (${t} at time zone ${tz()})::date)::bigint as owner_net`)[0];
   const payouts = Number(q.payouts), purchases = Number(q.purchases), expenses = Number(q.expenses), ownerNet = Number(q.owner_net);
   return { payoutsCents: payouts, purchasesCents: purchases, purchasesUnknown: q.purchases_unknown as number, expensesCents: expenses, ownerNetCents: ownerNet, netCashCents: payouts - purchases - expenses + ownerNet };
 }
@@ -107,13 +108,14 @@ export async function receivables(tx: Tx) {
 }
 
 /** The business's home time zone. Days start and end here, wherever the server happens to run. */
+/** @deprecated use tz() from @/lib/time. Kept so older imports keep working. */
 export const BUSINESS_TZ = process.env.BUSINESS_TZ || "America/Chicago";
 
 /** The instant a calendar day begins in the business time zone. Month and day may overflow (day 0, month 12) like Date.UTC. */
-export function tzDayStart(y: number, m: number, d: number, tz = BUSINESS_TZ): Date {
+export function tzDayStart(y: number, m: number, d: number, zone = tz()): Date {
   const wall = Date.UTC(y, m, d);
   const offsetAt = (t: number) => {
-    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }).formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }).formatToParts(new Date(t)).map((x) => [x.type, x.value]));
     return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - t;
   };
   let t = wall - offsetAt(wall);
@@ -121,8 +123,8 @@ export function tzDayStart(y: number, m: number, d: number, tz = BUSINESS_TZ): D
   return new Date(t);
 }
 /** Today's year, month (0 based) and day in the business time zone. */
-export function tzToday(now = new Date(), tz = BUSINESS_TZ): { y: number; m: number; d: number } {
-  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "numeric", day: "numeric" }).formatToParts(now).map((x) => [x.type, x.value]));
+export function tzToday(now = new Date(), zone = tz()): { y: number; m: number; d: number } {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "numeric", day: "numeric" }).formatToParts(now).map((x) => [x.type, x.value]));
   return { y: +p.year, m: +p.month - 1, d: +p.day };
 }
 

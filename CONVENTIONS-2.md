@@ -1,0 +1,21 @@
+# Wave 2: production readiness. Read CONVENTIONS.md first; everything there still applies. This file adds to it.
+
+Goal: docs/DIRECTIVE.md. Starting point: the app is built and locally tested (291 tests, 85 screens crawl clean). Known gaps: docs/11-limitations.md. Do NOT rebuild. Preserve working behavior. Every existing test must keep passing unless the directive changes the behavior, in which case update the test and say so in your notes.
+
+## New shared pieces since wave 1
+- `src/lib/time.ts`: `tz()`, `fmtDate`, `fmtDay`, `fmtDateTime`, `fmtWeekday`, `fmtTime`, `todayISO`. The owner's time zone (database setting business.timezone, read through `app.tz()`) drives every date. In files you own, replace every `toLocaleDateString` / `toLocaleString` / `toISOString().slice(0,10)` used for display or for "today" with these. SQL "today" is `app.today()`.
+- `src/server/core.ts`: `cancelSale(tx, saleId)` (undo a sale: restores item, order, listings, take-down tasks). `recordSale` raises `update_quantity` / `delist` tasks for multi-item listings.
+- Large uploads: client `prepareUploads(fd)` from `src/lib/upload-client.ts` before calling a file-receiving server action; server `await hydrateUploads(fd, ctx.userId)` from `src/lib/uploads.ts` at the top of that action. `deleteFile(path)` in `src/lib/storage.ts`.
+- `<Scanner>` is no longer a `<form>` and can sit inside forms.
+- Migrations 0900 (RLS checks once per query; it rewrites every policy at the end, so new policies written in the plain `app.is_active()` style are fine) and 0910 (`app.tz()`, `app.today()`, exact helper expiry, `app.age_days`).
+- e2e helpers: `e2e/crawl.mjs`, `e2e/dump.mjs`, `e2e/flow1.mjs`, `e2e/flow2.mjs`, `e2e/seed.ts` (a seeded sample studio). You may add your own e2e scripts under `e2e/<yourname>-*.mjs`.
+
+## Rules for this wave
+- Ownership is strict again: edit only what your assignment lists. If you need a change in a file you don't own, write the exact request in your notes file under "Requests for the integrator" and build your side so it degrades safely until it lands.
+- Migrations: your own file, number given in your assignment, additive. Build and test it on a scratch database BEFORE saving it into supabase/migrations/ (every other agent's tests apply every file in that folder, so a broken file there breaks everyone). Scratch: `scripts/localdb.sh rs_scratch_<you>` then `psql -h /tmp -p 54329 -U postgres -d rs_scratch_<you> -v ON_ERROR_STOP=1 -f /tmp/<yourfile>.sql`. After saving, also apply it to `resale_dev`. Write migrations so they are safe to run twice (`if not exists`, `create or replace`, `drop policy if exists`).
+- You MAY run a browser check of your own screens this wave, on your own port and build directory so agents don't collide: `NEXT_DIST_DIR=.next-<you> PORT=<port> npx next dev` is NOT available (no distDir switch is configured); instead rely on tests plus the integrator's crawl. Still forbidden: `next build`, `next dev`, `npm install`. If you need a dependency, request it in notes and code so the feature reports "not available" without it.
+- Honesty rules are unchanged and are the point of this wave: three labels only, "Tested" (you ran it here), "Built, not yet run" (needs a real service or device), "Not built". Automated tests are never proof that an external integration works.
+- No real credentials exist in this environment: no Supabase project, no Vercel, no GitHub repo, no AI key, no Whatnot token, no email or push provider, no devices or printers. Build so each of these works the moment the credential is set, with a clear on-screen state until then, and list in your notes exactly what must be done to verify it for real.
+- Financial rule that applies everywhere: unknown is never zero; anything the app can't classify goes to an exception queue for a person, it is never dropped or guessed.
+- Notes go in `docs/_notes/w2-<yourname>.md`: what changed (files), what you tested and the exact result lines, which limitations from docs/11-limitations.md (cite the item numbers) are now fixed, still open, or unchanged, requests for the integrator, and the remaining real-world verification steps.
+- Final message to the integrator: short and factual. Test summary line pasted. Nothing claimed that was not run.
