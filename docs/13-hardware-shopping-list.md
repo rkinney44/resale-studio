@@ -1,6 +1,6 @@
 # Hardware shopping list
 
-For Rob and Kaitlyn. Written 2026-12-15.
+For Rob and Kaitlyn. Written 2026-12-15. Updated 2026-12-17: her existing black totes with yellow lids are the bins, so no bins or bin label holders are bought.
 
 **Read this first.** Nothing on this list has been plugged in or printed with. Every compatibility statement below comes from the maker's own web page, read on 2026-12-15, and is cited in [04 Hardware and printing](04-hardware-and-printing.md). Where the maker's pages did not answer a question, this page says **unverified**. Prices change, so none are given: use the link and check the current price.
 
@@ -12,6 +12,7 @@ For Rob and Kaitlyn. Written 2026-12-15.
 |---|---|---|---|
 | Label printer | Brother QL-800 | Item, bin and purchase labels, printed from a Mac or Windows computer as a PDF | USB only. Brother's specification lists USB as the only interface. It cannot print from an iPhone or iPad. |
 | Shipping label printer | Rollo USB (X1038) | 4 x 6 inch shipping labels, printed from a Mac or Windows computer | Rollo: "requires your printer to be connected to your computer or laptop via a USB cable". It cannot print from an iPhone or iPad. |
+| Storage totes | Heavy duty black totes with yellow snap lids, about 27 gallon (HDX Tough Storage or a look-alike such as Sterilite Industrial, Commander or Member's Mark; brand not confirmed) | These are the bins. Each tote is one bin in the app with its own bin label. | Buy no other bins or totes. Put the bin label on the tote body, not the lid, because the lids are all the same and get swapped. |
 
 With only these two printers, everything in the app can be printed, from a computer. The phone is then used for scanning, photos and shelving, not for printing.
 
@@ -19,8 +20,10 @@ With only these two printers, everything in the app can be printed, from a compu
 
 | Item | Exact model | Qty | What it is for | Link | Restrictions and notes | Required? |
 |---|---|---|---|---|---|---|
-| Item label rolls | Brother DK-1209 (part DK1209), die-cut, 28.9 mm x 62 mm, 800 labels per roll | 1 | 100 item labels, about 20 shelf and bin labels, test prints and waste. One roll leaves well over 600 spare. | https://www.brother-usa.com/p/label-printer-rolls/DK1209 | Brother lists it as compatible with the QL-800, QL-810W, QL-820NWB and QL-1110NWB. Use genuine DK rolls: the printer reads the roll type. Check current price. | Required |
+| Item label rolls | Brother DK-1209 (part DK1209), die-cut, 28.9 mm x 62 mm, 800 labels per roll | 1 | 100 item labels, test prints and waste. Tote labels print on the Rollo instead (see below). One roll leaves well over 600 spare. | https://www.brother-usa.com/p/label-printer-rolls/DK1209 | Brother lists it as compatible with the QL-800, QL-810W, QL-820NWB and QL-1110NWB. Use genuine DK rolls: the printer reads the roll type. Check current price. | Required |
 | 4 x 6 inch shipping labels | Rollo 4 x 6 Stack Label, fanfold, 500 labels per pack | 1, only if she is running low | Shipping labels for trial orders | https://www.rollo.com/product/stack-label/ | Rollo's page does not use the words "direct thermal" for this product. It is Rollo's own label for its printers. Check current price. | Required only if stock is low |
+
+Bin labels for her totes print on the Rollo 4 x 6 labels she already uses: choose "Rollo 4 x 6 inch" on Shelf and bin labels and it prints three 4 x 2 inch bin labels per sheet. One sheet covers three totes, so no extra label stock is needed for them.
 
 Nothing else is needed for the trial. The phone camera scans labels (not yet tried on her phone), and both printers she owns work from a computer.
 
@@ -36,12 +39,13 @@ Nothing else is needed for the trial. The phone camera scans labels (not yet tri
 | Strung tags for clothing | Avery Marking Tags, strung, 3-1/4 x 1-15/16 in, product 12200, 1,000 per pack | 1 pack per 1,000 garments that need a tag | Stick the DK-1209 item label on the tag and loop it onto the garment. No tagging gun needed. | https://www.avery.com/products/tags/12200 | Avery lists these as handwrite only (not for running through a printer). The item label (62 x 29 mm, about 2.44 x 1.14 in) fits on the tag face by size; not tried. Check current price. | Optional, only if hangtags are used |
 | Tagging gun | Uline Standard Price Tag Gun, H-863 | 1 | Attaching unstrung tags or printed hangtags to garments | https://www.uline.com/Product/Detail/H-863/Retail-Marking-Guns/Standard-Price-Tag-Gun | Uline recommends it for cotton, knits, cotton twill and corduroy, and says fine-fabric needles and fasteners do not fit it. It puts a small hole in the garment: do not use it on delicate fabric. Not needed with strung tags. Check current price. | Optional, only if hangtags are used |
 | Fasteners for the tagging gun | Uline Price Tag Fasteners, 1 inch, S-7105, 5,000 per carton | 1 carton | Refills for the H-863 | https://www.uline.com/Product/Detail/S-7105/Retail-Marking-Products/1-Price-Tag-Fasteners | Uline: fits the Standard and Long Needle price tag guns. Check current price. | Optional, with the tagging gun |
-| Bin label holders | Uline Label Holders and Inserts for Stackable Bins, 4 x 1-3/4 in, S-15578, 25 holders per pack | 1 pack per 25 bins | A clear holder on the front of each bin so the bin label can be swapped | https://www.uline.com/Product/Detail/S-15578/Plastic-Bins/Label-Holders-and-Inserts-for-Stackable-Bins-4-x-1-3-4 | Self-adhesive. Uline lists the Uline stackable bins it is sized for. A DK-1209 label (62 x 29 mm) fits inside the 4 x 1-3/4 in holder by size; not tried. Sticking the label straight on the bin works too. Check current price. | Optional |
 
 ## What was deliberately left off
 
 | Not listed | Why |
 |---|---|
+| Bins, totes or storage containers | She already owns heavy duty black totes with yellow lids. Use those as the bins. |
+| Bin label holders (for example Uline S-15578) | Uline sizes them for its own stackable bins, not for these totes. Stick the bin label straight on the tote. |
 | Brother QL-1110NWB | It takes labels up to 4 inches wide and Brother lists DK-1209 as compatible, but she already has a 4 x 6 printer and the QL-820NWB covers the small label. |
 | A 2 x 1 inch thermal printer | The app supports the size, but adding a third label stock and printer adds setup with no gain. |
 | Printed hangtag card stock | The app prints a 2 x 3.5 inch hangtag PDF for any regular printer. Card stock is a stationery item; no specific product page was checked. |

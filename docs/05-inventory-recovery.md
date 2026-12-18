@@ -29,7 +29,7 @@ Sending a new owner to this screen from Home is a request to the integrator (the
 | Buy enough label stock for a first week | Running out mid-session breaks the rhythm |
 | Clear one table as the labeling station | Unlabeled on the left, labeled on the right |
 | Decide your shelving units and give each a letter | The app names every spot from that letter |
-| Have bins or totes on the shelves before you start | An item needs a place to go the moment it is labeled |
+| Have her black totes with yellow lids out and labeled before you start. Each tote is one bin. | An item needs a place to go the moment it is labeled |
 | Charge the phone or iPad and the scanner | |
 
 Do not sort the inventory first. Sorting by brand or size before labeling is extra handling. Label things in the order they come to hand, and let search do the sorting.
@@ -42,6 +42,17 @@ Do not sort the inventory first. Sorting by brand or size before labeling is ext
 4. Print the labels: **More, Labels, Shelf and bin labels**. Select a whole unit at a time.
 5. Stick each label where you can scan it without moving anything.
 6. Add a "holding" bin or two for things you cannot place yet. An item in a holding bin is still accounted for.
+
+### Labeling the totes
+
+Her heavy duty black totes with yellow lids are the bins. Nothing new needs buying.
+
+| Question | Answer |
+|---|---|
+| Which label | Shelf and bin labels, size **Rollo 4 x 6 inch**. It prints three 4 x 2 inch bin labels per sheet with the bin code in large text. The small Brother label (62 x 29 mm) also works but is hard to read from across the room. |
+| Where on the tote | On the tote body, on the end or side that faces you when it is shelved or stacked. Not on the yellow lid: the lids are all alike and get swapped, so a label on a lid ends up on the wrong tote. |
+| Stacked on the floor | Each tote is its own bin. Add it under Shelves & Bins as one bin (for example `TOTE-01`), or as a unit with one shelf per stack (for example unit F with 3 bins on shelf 1 for three floor stacks). Label the side so it can be scanned without unstacking. |
+| On black plastic | A white thermal label reads well on black, and the barcode scans the same. Wipe the spot clean and dry first. Unverified: how well the label glue holds on this plastic over months. Stick one, scan it, and check it a week later before labeling all of them. |
 
 Keep codes in the app's pattern (letter, shelf, bin). Free-form names such as `PHOTO` only work from a scanned label, not when typed.
 

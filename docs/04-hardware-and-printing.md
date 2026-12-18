@@ -242,7 +242,7 @@ In the app choose "2 x 1 inch thermal label".
 
 ### Rollo and other 4 x 6 inch printers
 
-In the app choose "Rollo 4 x 6 inch". Item labels print twelve to a sheet for cutting apart. Shelf and bin labels print three large ones to a sheet.
+In the app choose "Rollo 4 x 6 inch". Item labels print twelve to a sheet for cutting apart. Shelf and bin labels print three large ones to a sheet. This is the size to use on her black totes with yellow lids: put the label on the tote body, not the lid.
 
 **Mac**
 

@@ -56,7 +56,7 @@ Open **More, Get Organized**. It has three steps. The full plan for the whole ex
 1. Tap **Set up shelves and bins** (this opens Shelves & Bins).
 2. Tap to add storage. Pick a shelving unit, a garment rack, one bin, a station, or a room.
 3. For a shelving unit, give it a letter, say how many shelves and how many bins per shelf. The app names each spot for you, like `A-03-02` (unit A, shelf 3, bin 2).
-4. Print the shelf and bin labels (More, Labels, **Shelf and bin labels**) and stick one on each spot.
+4. Print the shelf and bin labels (More, Labels, **Shelf and bin labels**) and stick one on each spot. Her black totes with yellow lids are the bins: choose the **Rollo 4 x 6 inch** size for big labels, and stick each one on the tote itself, not the lid, since the lids get swapped.
 
 Tip: if you set how many items a bin holds, Home can tell you how much space is left.
 
