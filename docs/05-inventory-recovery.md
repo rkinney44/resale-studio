@@ -51,7 +51,7 @@ Her heavy duty black totes with yellow lids are the bins. Nothing new needs buyi
 |---|---|
 | Which label | Shelf and bin labels, size **Rollo 4 x 6 inch**. It prints three 4 x 2 inch bin labels per sheet with the bin code in large text. The small Brother label (62 x 29 mm) also works but is hard to read from across the room. |
 | Where on the tote | On the tote body, on the end or side that faces you when it is shelved or stacked. Not on the yellow lid: the lids are all alike and get swapped, so a label on a lid ends up on the wrong tote. |
-| Stacked on the floor | Each tote is its own bin. Add it under Shelves & Bins as one bin (for example `TOTE-01`), or as a unit with one shelf per stack (for example unit F with 3 bins on shelf 1 for three floor stacks). Label the side so it can be scanned without unstacking. |
+| Stacked on the floor | Each tote is its own bin. Add the stack under Shelves & Bins as its own unit with 1 shelf and one bin per tote, counted from the bottom: a stack of three is `F-01-01` (bottom) to `F-01-03` (top). Label the side so it can be scanned without unstacking. |
 | On black plastic | A white thermal label reads well on black, and the barcode scans the same. Wipe the spot clean and dry first. Unverified: how well the label glue holds on this plastic over months. Stick one, scan it, and check it a week later before labeling all of them. |
 
 Keep codes in the app's pattern (letter, shelf, bin). Free-form names such as `PHOTO` only work from a scanned label, not when typed.
